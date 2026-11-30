@@ -145,11 +145,12 @@ def test_address_and_app_password_come_from_the_environment(monkeypatch: pytest.
     assert settings.smtp_tls == "starttls" and settings.folder_archive == "[Google Mail]/All Mail"
 
 
-def test_the_plugin_refuses_to_start_without_an_app_password(monkeypatch: pytest.MonkeyPatch):
+def test_the_plugin_refuses_to_start_without_an_app_password_or_oauth(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MAILBOX_ACCOUNT", "owner@example.com")
-    monkeypatch.delenv("MAILBOX_PASSWORD", raising=False)
+    for name in ("MAILBOX_PASSWORD", "MAILBOX_OAUTH_CLIENT_ID", "MAILBOX_OAUTH_CLIENT_SECRET", "MAILBOX_OAUTH_REFRESH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
 
-    with pytest.raises(ValidationError, match="password"):
+    with pytest.raises(ValidationError, match="Set MAILBOX_PASSWORD, or all of MAILBOX_OAUTH_"):
         GmailSettings()  # type: ignore[call-arg]
 
 

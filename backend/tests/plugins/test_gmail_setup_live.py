@@ -1,6 +1,6 @@
 # Gmail setup's Auto-Expunge warning (#97) against a real Gmail account: GreenMail has no such
-# setting. Opt in with GMAIL_ADDRESS, GMAIL_APP_PASSWORD and GMAIL_AUTO_EXPUNGE (on|off, what the
-# account is set to in Gmail → Settings → Forwarding and POP/IMAP); skipped otherwise. The check
+# setting. Opt in with the live account's settings (tests/utils/gmail_account.py: an app password or
+# OAuth) and GMAIL_AUTO_EXPUNGE (on|off, what the account is set to in Gmail → Settings → Forwarding and POP/IMAP); skipped otherwise. The check
 # only adds one probe message to the Trash; it touches no other mail.
 import os
 
@@ -10,19 +10,19 @@ from fastapi.testclient import TestClient
 from app.main import app
 from tests.test_plugins.test_setup_checklist import gmail_plugins_yaml
 from tests.utils.auth import bearer_headers
-from tests.utils.gmail_account import ADDRESS_ENV, APP_KEY_ENV, GMAIL_ADDRESS, GMAIL_APP_KEY
+from tests.utils.gmail_account import GMAIL_CONFIGURED, NOT_CONFIGURED, plugin_settings
 
 EXPECTED = os.environ.get("GMAIL_AUTO_EXPUNGE", "")
 
 pytestmark = pytest.mark.skipif(
-    not (GMAIL_ADDRESS and GMAIL_APP_KEY and EXPECTED in ("on", "off")),
-    reason=f"set {ADDRESS_ENV}, {APP_KEY_ENV} and GMAIL_AUTO_EXPUNGE=on|off to run against a real Gmail account",
+    not (GMAIL_CONFIGURED and EXPECTED in ("on", "off")),
+    reason=f"{NOT_CONFIGURED}, and GMAIL_AUTO_EXPUNGE=on|off, to run against a real Gmail account",
 )
 
 
 def test_the_checklist_warns_exactly_when_auto_expunge_is_on(tmp_path, monkeypatch):
     """AC: with auto-expunge on the checklist shows the warning; with it off, it doesn't."""
-    gmail_plugins_yaml(tmp_path, monkeypatch, {"MAILBOX_ACCOUNT": GMAIL_ADDRESS, "MAILBOX_PASSWORD": GMAIL_APP_KEY})
+    gmail_plugins_yaml(tmp_path, monkeypatch, plugin_settings())
 
     with TestClient(app, headers=bearer_headers()) as client:
         checklist = client.post("/api/v1/connections/gmail/check").json()

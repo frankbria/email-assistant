@@ -205,7 +205,7 @@ A checklist in the app's settings, with live checks:
 - **Nothing is lost compared with the Gmail API for v1:**
   - labels, threads and search (`X-GM-RAW`) are all available over IMAP
   - Pub/Sub push is unusable without a public endpoint anyway
-- **Fallback if app passwords stop being available** for an account (Advanced Protection, or a Workspace admin policy): OAuth (XOAUTH2) **over the same IMAP/SMTP connection**. That only changes the sign-in, not the plugin. **[Call]**
+- **Fallback if app passwords stop being available** for an account (Advanced Protection, or a Workspace admin policy): OAuth (XOAUTH2) **over the same IMAP/SMTP connection**. That only changes the sign-in, not the plugin. **[Call]** Built (2026-11-30) after a new personal test account was offered no app password even with 2-Step Verification on: `MAILBOX_OAUTH_*` settings in `packages/imap-mailbox`, and `gmail-oauth-token` to get the refresh token once (plugins/gmail/README.md).
 
 ## 8. AI pipeline
 

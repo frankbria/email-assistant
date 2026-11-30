@@ -33,6 +33,7 @@ from mailbox_contract import (
     SendResult,
 )
 
+from imap_mailbox.oauth import AccessTokens, TokenRefreshError, xoauth2
 from imap_mailbox.settings import ImapMailboxSettings
 
 logger = logging.getLogger(__name__)
@@ -127,6 +128,16 @@ class ImapMailbox:
     def __init__(self, settings: ImapMailboxSettings) -> None:
         self.settings = settings
         self.folders = Folders(inbox=settings.folder_inbox, archive=settings.folder_archive, sent=settings.folder_sent)
+        self._tokens = (
+            AccessTokens(
+                token_url=settings.oauth_token_url or "",
+                client_id=settings.oauth_client_id or "",
+                client_secret=settings.oauth_client_secret or "",
+                refresh_token=settings.oauth_refresh_token or "",
+            )
+            if settings.uses_oauth
+            else None
+        )
 
     # --- plain-language failures (providers override these) ---------------------------
 
@@ -139,6 +150,9 @@ class ImapMailbox:
     def login_rejected_message(self, protocol: str) -> str:
         return f"The {protocol} server rejected the login."
 
+    def token_refused_message(self, detail: str) -> str:
+        return f"{detail} Make a new refresh token and update MAILBOX_OAUTH_REFRESH_TOKEN."
+
     def handshake_failed_message(self, protocol: str, host: str, port: int) -> str:
         return (
             f"The {protocol} server at {host}:{port} didn't respond as expected. Check the port and the security setting (STARTTLS or SSL)."
@@ -150,10 +164,53 @@ class ImapMailbox:
         # A pinned CA (e.g. Proton Bridge's exported certificate) replaces the system store.
         return ssl.create_default_context(cafile=self.settings.ca_cert_path)
 
+    def _oauth_response(self) -> str | None:
+        """The XOAUTH2 client response for the next sign-in, or None when signing in with a password.
+        Fetched before connecting, so a token failure never leaves a connection open."""
+        if self._tokens is None:
+            return None
+        try:
+            return xoauth2(self.settings.username, self._tokens.current())
+        except TokenRefreshError as error:
+            if error.rejected:
+                raise MailboxError(ErrorCode.AUTH_FAILED, self.token_refused_message(error.message)) from error
+            raise MailboxError(ErrorCode.UNAVAILABLE, error.message) from error
+
+    def _imap_sign_in(self, connection: imaplib.IMAP4, oauth_response: str | None) -> None:
+        if oauth_response is None:
+            connection.login(self.settings.username, self.settings.password or "")
+            return
+        answers = iter([oauth_response.encode()])
+        try:
+            # After a refusal the server sends an error challenge; the empty answer ends the exchange.
+            connection.authenticate("XOAUTH2", lambda _challenge: next(answers, b""))
+        except imaplib.IMAP4.error:
+            if self._tokens is not None:
+                self._tokens.forget()
+            raise
+
+    def _smtp_sign_in(self, connection: smtplib.SMTP, oauth_response: str | None) -> None:
+        if oauth_response is None:
+            connection.login(self.settings.username, self.settings.password or "")
+            return
+        answers = iter([oauth_response])
+
+        def respond(challenge: bytes | None = None) -> str:
+            return next(answers, "")
+
+        connection.ehlo_or_helo_if_needed()
+        try:
+            connection.auth("XOAUTH2", respond, initial_response_ok=True)
+        except smtplib.SMTPAuthenticationError:
+            if self._tokens is not None:
+                self._tokens.forget()
+            raise
+
     @contextmanager
     def _imap(self) -> Iterator[imaplib.IMAP4]:
         host, port = self.settings.imap_host, self.settings.imap_port
         tls = self.settings.imap_tls or self.settings.tls
+        oauth_response = self._oauth_response()
         try:
             if tls == "ssl":
                 connection: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, ssl_context=self._tls_context(), timeout=15)
@@ -171,7 +228,7 @@ class ImapMailbox:
         except OSError as error:
             raise MailboxError(ErrorCode.UNAVAILABLE, self.unreachable_message("IMAP", host, port), restartable=True) from error
         try:
-            connection.login(self.settings.username, self.settings.password)
+            self._imap_sign_in(connection, oauth_response)
         except imaplib.IMAP4.error as error:
             with suppress(Exception):
                 connection.logout()
@@ -186,6 +243,7 @@ class ImapMailbox:
     def _smtp(self) -> Iterator[smtplib.SMTP]:
         host, port = self.settings.smtp_host, self.settings.smtp_port
         tls = self.settings.smtp_tls or self.settings.tls
+        oauth_response = self._oauth_response() if self.settings.smtp_login else None
         try:
             if tls == "ssl":
                 connection: smtplib.SMTP = smtplib.SMTP_SSL(host, port, context=self._tls_context(), timeout=15)
@@ -194,7 +252,7 @@ class ImapMailbox:
                 if tls == "starttls":
                     connection.starttls(context=self._tls_context())
             if self.settings.smtp_login:
-                connection.login(self.settings.username, self.settings.password)
+                self._smtp_sign_in(connection, oauth_response)
         except smtplib.SMTPAuthenticationError as error:
             raise MailboxError(ErrorCode.AUTH_FAILED, self.login_rejected_message("SMTP")) from error
         except ssl.SSLCertVerificationError as error:
