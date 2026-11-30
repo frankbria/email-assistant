@@ -304,8 +304,9 @@ def test_anything_but_a_desktop_client_is_refused(tmp_path, content):
 
 
 def test_the_pkce_challenge_matches_rfc_7636():
-    # RFC 7636 appendix B's example.
-    assert oauth_token.code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    # RFC 7636 appendix B's published example verifier and challenge: public test values, not a secret.
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"  # ggignore
+    assert oauth_token.code_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"  # ggignore
 
 
 def test_the_consent_page_asks_for_offline_mail_access_with_pkce():
