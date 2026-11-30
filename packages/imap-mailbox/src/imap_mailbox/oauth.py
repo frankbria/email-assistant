@@ -13,6 +13,11 @@ from collections.abc import Callable
 
 # Refresh this long before the access token runs out, so no login races its expiry.
 EXPIRY_MARGIN_SECONDS = 60
+# Short enough that a stalled token endpoint leaves the health check time to report it.
+REQUEST_TIMEOUT_SECONDS = 5
+# After a failed refresh, report the same failure this long instead of asking again, so one health
+# check (IMAP, then SMTP) never waits on a stalled endpoint twice.
+RETRY_AFTER_SECONDS = 30
 # The token endpoint's errors that mean the client or the refresh token is wrong or revoked.
 REJECTED_ERRORS = frozenset({"invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope"})
 
@@ -41,7 +46,7 @@ def post_form(url: str, fields: dict[str, str]) -> object:
         headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=15) as response:  # noqa: S310 (the configured https token URL)
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:  # noqa: S310 (the configured https token URL)
         return json.loads(response.read())
 
 
@@ -79,12 +84,21 @@ class AccessTokens:
         self._clock = clock
         self._token: str | None = None
         self._expires_at = 0.0
+        self._failure: TokenRefreshError | None = None
+        self._failed_at = 0.0
         self._lock = threading.Lock()
 
     def current(self) -> str:
         with self._lock:
             if self._token is None or self._clock() >= self._expires_at:
-                token, lifetime = self._refresh()
+                if self._failure is not None and self._clock() < self._failed_at + RETRY_AFTER_SECONDS:
+                    raise self._failure
+                try:
+                    token, lifetime = self._refresh()
+                except TokenRefreshError as error:
+                    self._failure, self._failed_at = error, self._clock()
+                    raise
+                self._failure = None
                 self._token = token
                 self._expires_at = self._clock() + max(0.0, lifetime - EXPIRY_MARGIN_SECONDS)
             return self._token

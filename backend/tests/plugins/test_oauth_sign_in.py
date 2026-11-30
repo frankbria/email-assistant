@@ -151,6 +151,27 @@ def test_a_cut_off_answer_is_not_a_credentials_problem():
     assert not raised.value.rejected
 
 
+def test_a_failed_refresh_isnt_retried_at_once():
+    """One health check signs in to IMAP and then SMTP: a stalled endpoint is waited on once."""
+    calls: list[str] = []
+    clock = Clock()
+
+    def post(url: str, fields: dict[str, str]) -> object:
+        calls.append(url)
+        if len(calls) == 1:
+            raise TimeoutError("timed out")
+        return {"access_token": "access", "expires_in": 3600}
+
+    cache = tokens(post, clock)
+    for _ in range(2):
+        with pytest.raises(TokenRefreshError):
+            cache.current()
+    assert len(calls) == 1
+    clock.now += 31
+    assert cache.current() == "access"
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("answer", [{}, {"access_token": ""}, ["not", "an", "object"]])
 def test_an_answer_without_an_access_token_is_an_error(answer):
     with pytest.raises(TokenRefreshError, match="no access token"):
