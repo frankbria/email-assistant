@@ -45,6 +45,9 @@ class ImapMailboxSettings(BaseSettings):
                 )
             if not self.oauth_token_url:
                 raise ValueError("OAuth sign-in needs MAILBOX_OAUTH_TOKEN_URL.")
+            # The refresh token and client secret travel in the request body.
+            if not self.oauth_token_url.lower().startswith("https://"):
+                raise ValueError("MAILBOX_OAUTH_TOKEN_URL must be an https:// address.")
         return self
 
     @property

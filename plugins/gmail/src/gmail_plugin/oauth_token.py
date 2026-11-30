@@ -15,9 +15,11 @@ secrets. Standard library only, so it runs anywhere Python does.
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import secrets
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,6 +32,9 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 # Google's scope for IMAP, SMTP and POP; Gmail's narrower scopes don't cover IMAP.
 SCOPE = "https://mail.google.com/"
 WAIT_SECONDS = 300
+# How long one browser connection may take to send its request, so an idle one (browsers open
+# spare connections) can't hold up the redirect queued behind it.
+REQUEST_SECONDS = 10
 
 
 class SetupError(Exception):
@@ -74,14 +79,15 @@ def authorization_url(*, client_id: str, redirect_uri: str, verifier: str, state
 
 
 def callback_code(path: str, state: str) -> str | None:
-    """The authorization code from Google's redirect, None for any other request (e.g. a favicon)."""
+    """The authorization code from Google's redirect for this request; None for anything else (a
+    favicon, or a stale redirect from an earlier run), which is ignored while the wait goes on."""
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+    if query.get("state") != [state]:
+        return None
     if "error" in query:
         raise SetupError(f"Google didn't grant access: {query['error'][0]}.")
     if "code" not in query:
         return None
-    if query.get("state") != [state]:
-        raise SetupError("The answer from the browser didn't match this request; run the command again.")
     return query["code"][0]
 
 
@@ -102,6 +108,7 @@ class LoopbackServer(HTTPServer):
 
 class CallbackHandler(BaseHTTPRequestHandler):
     server: LoopbackServer
+    timeout = REQUEST_SECONDS
 
     def do_GET(self) -> None:
         try:
@@ -126,13 +133,16 @@ class CallbackHandler(BaseHTTPRequestHandler):
         """Quiet: the request line carries the authorization code."""
 
 
-def wait_for_code(server: LoopbackServer) -> str:
+def wait_for_code(server: LoopbackServer, wait_seconds: float = WAIT_SECONDS) -> str:
+    deadline = time.monotonic() + wait_seconds
     while server.code is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or server.timed_out:
+            raise SetupError(f"No answer from the browser within {wait_seconds / 60:g} minutes.")
+        server.timeout = remaining  # the whole wait, not each connection's
         server.handle_request()
         if server.error is not None:
             raise server.error
-        if server.timed_out:
-            raise SetupError(f"No answer from the browser within {WAIT_SECONDS // 60} minutes.")
     return server.code
 
 
@@ -151,7 +161,7 @@ def exchange_code(*, client_id: str, client_secret: str, code: str, verifier: st
             answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
         raise SetupError(f"Google refused the code (HTTP {error.code}): {error.read().decode(errors='replace')}") from error
-    except (OSError, ValueError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         raise SetupError(f"Can't reach Google's token server: {error}") from error
     refresh_token = answer.get("refresh_token") if isinstance(answer, dict) else None
     if not isinstance(refresh_token, str) or not refresh_token:

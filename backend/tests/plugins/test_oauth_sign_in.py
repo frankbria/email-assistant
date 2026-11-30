@@ -4,10 +4,12 @@
 # signs in for real.
 import base64
 import hashlib
+import http.client
 import imaplib
 import io
 import json
 import smtplib
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -126,6 +128,15 @@ def test_an_unreachable_token_server_is_not_a_credentials_problem(failure):
     assert not raised.value.rejected
 
 
+def test_a_cut_off_answer_is_not_a_credentials_problem():
+    def post(url: str, fields: dict[str, str]) -> object:
+        raise http.client.IncompleteRead(b'{"access_tok', 40)
+
+    with pytest.raises(TokenRefreshError) as raised:
+        tokens(post).current()
+    assert not raised.value.rejected
+
+
 @pytest.mark.parametrize("answer", [{}, {"access_token": ""}, ["not", "an", "object"]])
 def test_an_answer_without_an_access_token_is_an_error(answer):
     with pytest.raises(TokenRefreshError, match="no access token"):
@@ -148,6 +159,7 @@ def test_settings_take_a_password_or_oauth():
         {"password": "secret", **OAUTH},  # both
         {"oauth_client_id": "client-id", "oauth_refresh_token": "refresh-token"},  # OAuth without its secret
         dict(OAUTH),  # OAuth without a token URL (the generic plugin has no default)
+        {"oauth_token_url": "http://oauth2.example.com/token", **OAUTH},  # credentials in cleartext
     ],
 )
 def test_settings_refuse_anything_but_exactly_one_way(settings):
@@ -327,8 +339,9 @@ def test_the_consent_page_asks_for_offline_mail_access_with_pkce():
 def test_the_browser_redirect_gives_the_code_only_with_the_right_state():
     assert oauth_token.callback_code("/?state=s1&code=abc&scope=https://mail.google.com/", "s1") == "abc"
     assert oauth_token.callback_code("/favicon.ico", "s1") is None
-    with pytest.raises(oauth_token.SetupError, match="didn't match"):
-        oauth_token.callback_code("/?state=other&code=abc", "s1")
+    # A redirect for another run (stale, or not ours) is ignored rather than ending this one.
+    assert oauth_token.callback_code("/?state=other&code=abc", "s1") is None
+    assert oauth_token.callback_code("/?error=access_denied&state=other", "s1") is None
     with pytest.raises(oauth_token.SetupError, match="access_denied"):
         oauth_token.callback_code("/?error=access_denied&state=s1", "s1")
 
@@ -352,6 +365,32 @@ def test_the_loopback_server_waits_for_googles_redirect():
         assert oauth_token.wait_for_code(server) == "the-code"
         thread.join(timeout=5)
     assert statuses == [404, 200]
+
+
+def test_an_idle_browser_connection_doesnt_hold_up_the_redirect(monkeypatch):
+    monkeypatch.setattr(oauth_token.CallbackHandler, "timeout", 0.5)
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    statuses: list[int] = []
+
+    with oauth_token.LoopbackServer("s1") as server:
+        port = server.server_port
+        idle = socket.create_connection(("127.0.0.1", port))  # a spare connection that never sends
+
+        def browser() -> None:
+            with direct.open(f"http://127.0.0.1:{port}/?state=s1&code=the-code", timeout=5) as response:
+                statuses.append(response.status)
+
+        thread = threading.Thread(target=browser)
+        thread.start()
+        assert oauth_token.wait_for_code(server, wait_seconds=10) == "the-code"
+        thread.join(timeout=5)
+        idle.close()
+    assert statuses == [200]
+
+
+def test_the_wait_gives_up_after_its_deadline():
+    with oauth_token.LoopbackServer("s1") as server, pytest.raises(oauth_token.SetupError, match="No answer"):
+        oauth_token.wait_for_code(server, wait_seconds=0.2)
 
 
 def test_the_code_is_exchanged_for_the_refresh_token(monkeypatch):

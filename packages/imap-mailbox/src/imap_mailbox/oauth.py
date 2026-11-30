@@ -2,6 +2,7 @@
 password isn't always available: a long-lived refresh token is traded for short-lived access
 tokens at the provider's token endpoint. Tokens are never logged."""
 
+import http.client
 import json
 import threading
 import time
@@ -102,7 +103,8 @@ class AccessTokens:
             if name in REJECTED_ERRORS:
                 raise TokenRefreshError(f"The OAuth token server refused the credentials ({name}).", rejected=True) from error
             raise TokenRefreshError(f"The OAuth token server answered HTTP {error.code}.", rejected=False) from error
-        except (OSError, ValueError) as error:  # URLError is an OSError; ValueError covers a non-JSON answer
+        # URLError is an OSError; HTTPException covers a cut-off answer; ValueError a non-JSON one.
+        except (OSError, http.client.HTTPException, ValueError) as error:
             raise TokenRefreshError("Can't reach the OAuth token server.", rejected=False) from error
         token = answer.get("access_token") if isinstance(answer, dict) else None
         lifetime = answer.get("expires_in") if isinstance(answer, dict) else None
