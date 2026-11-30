@@ -49,7 +49,7 @@ def error_name(error: urllib.error.HTTPError) -> str:
     """The OAuth `error` field of a token endpoint's error answer, or "" if there isn't one."""
     try:
         body = json.loads(error.read())
-    except OSError, ValueError:
+    except OSError, http.client.HTTPException, ValueError:  # unreadable, cut off or not JSON
         return ""
     name = body.get("error") if isinstance(body, dict) else None
     return name if isinstance(name, str) else ""

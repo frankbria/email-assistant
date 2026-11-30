@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.14"
 # ///
 """Get the refresh token for Gmail's OAuth sign-in, once, on a machine with a browser.
 
@@ -160,7 +160,11 @@ def exchange_code(*, client_id: str, client_secret: str, code: str, verifier: st
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 (Google's https token URL)
             answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise SetupError(f"Google refused the code (HTTP {error.code}): {error.read().decode(errors='replace')}") from error
+        try:
+            detail = error.read().decode(errors="replace")
+        except OSError, http.client.HTTPException:  # the error body itself was cut off or stalled
+            detail = "no details"
+        raise SetupError(f"Google refused the code (HTTP {error.code}): {detail}") from error
     except (OSError, http.client.HTTPException, ValueError) as error:
         raise SetupError(f"Can't reach Google's token server: {error}") from error
     refresh_token = answer.get("refresh_token") if isinstance(answer, dict) else None

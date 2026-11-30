@@ -128,6 +128,20 @@ def test_an_unreachable_token_server_is_not_a_credentials_problem(failure):
     assert not raised.value.rejected
 
 
+def test_a_cut_off_error_answer_is_not_a_credentials_problem():
+    class CutOff(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"{", 30)
+
+    def post(url: str, fields: dict[str, str]) -> object:
+        raise urllib.error.HTTPError(GOOGLE_TOKEN_URL, 503, "unavailable", Message(), CutOff())
+
+    with pytest.raises(TokenRefreshError) as raised:
+        tokens(post).current()
+    assert not raised.value.rejected
+    assert "HTTP 503" in raised.value.message
+
+
 def test_a_cut_off_answer_is_not_a_credentials_problem():
     def post(url: str, fields: dict[str, str]) -> object:
         raise http.client.IncompleteRead(b'{"access_tok', 40)
@@ -160,11 +174,27 @@ def test_settings_take_a_password_or_oauth():
         {"oauth_client_id": "client-id", "oauth_refresh_token": "refresh-token"},  # OAuth without its secret
         dict(OAUTH),  # OAuth without a token URL (the generic plugin has no default)
         {"oauth_token_url": "http://oauth2.example.com/token", **OAUTH},  # credentials in cleartext
+        {"oauth_token_url": GOOGLE_TOKEN_URL, "tls": "none", **OAUTH},  # bearer token in cleartext
+        {"oauth_token_url": GOOGLE_TOKEN_URL, "smtp_tls": "none", **OAUTH},
     ],
 )
 def test_settings_refuse_anything_but_exactly_one_way(settings):
     with pytest.raises(ValidationError):
         ImapMailboxSettings(account="a@example.com", username="a", **settings)
+
+
+def test_plain_smtp_without_login_is_fine_with_oauth():
+    settings = ImapMailboxSettings(
+        account="a@example.com", username="a", oauth_token_url=GOOGLE_TOKEN_URL, smtp_tls="none", smtp_login=False, **OAUTH
+    )
+    assert settings.uses_oauth
+
+
+def test_a_refused_setting_never_echoes_the_credentials():
+    with pytest.raises(ValidationError) as raised:
+        ImapMailboxSettings(account="a@example.com", username="a", password="app-password-value", **OAUTH)
+    for secret in ("app-password-value", "client-secret", "refresh-token"):
+        assert secret not in str(raised.value)
 
 
 def test_gmail_oauth_needs_only_the_three_values():
