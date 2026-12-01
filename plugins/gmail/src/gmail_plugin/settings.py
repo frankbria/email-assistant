@@ -3,16 +3,21 @@ from typing import Any, Literal
 from imap_mailbox.settings import ImapMailboxSettings
 from pydantic import field_validator, model_validator
 
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+
 
 class GmailSettings(ImapMailboxSettings):
-    """MAILBOX_ACCOUNT (the Gmail address) and MAILBOX_PASSWORD (an app password) from the
-    environment; everything else defaults to Gmail's servers and folder names."""
+    """MAILBOX_ACCOUNT (the Gmail address) and either MAILBOX_PASSWORD (an app password) or, where
+    Google offers no app password, MAILBOX_OAUTH_CLIENT_ID, MAILBOX_OAUTH_CLIENT_SECRET and
+    MAILBOX_OAUTH_REFRESH_TOKEN (from `gmail-oauth-token`) from the environment; everything else
+    defaults to Gmail's servers and folder names."""
 
     imap_host: str = "imap.gmail.com"
     imap_port: int = 993
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 465
     tls: Literal["ssl", "starttls", "none"] = "ssl"
+    oauth_token_url: str | None = GOOGLE_TOKEN_URL
     # English names; other interface languages (and "[Google Mail]" accounts) set MAILBOX_FOLDER_*.
     folder_archive: str = "[Gmail]/All Mail"
     folder_sent: str = "[Gmail]/Sent Mail"

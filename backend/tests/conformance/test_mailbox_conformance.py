@@ -1,7 +1,7 @@
 # mailbox/1 conformance suite (spec §5.5): run against every plugin target in TARGETS.
 # A plugin is "supported" only when this passes. The plugin runs as a real MCP server
 # process, connected the way the app connects it; mail lives on the GreenMail test server, or
-# for the Gmail target on a disposable Gmail account (set GMAIL_ADDRESS and GMAIL_APP_PASSWORD).
+# for the Gmail target on a disposable Gmail account (tests/utils/gmail_account.py says what to set).
 import asyncio
 import os
 import sys
@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from app.plugins.config import PluginConfig, StdioTransport
 from app.plugins.registry import PluginRegistry
 from tests.conformance.test_no_permanent_remove import DESTRUCTIVE_NAME
-from tests.utils.gmail_account import ADDRESS_ENV, APP_KEY_ENV, GMAIL_ADDRESS, GMAIL_APP_KEY, gmail_account
+from tests.utils.gmail_account import GMAIL_CONFIGURED, NOT_CONFIGURED, gmail_account, plugin_env_from
 from tests.utils.mail_server import IMAP_PORT, MAIL_HOST, SMTP_PORT, Mailbox, new_mailbox
 from tests.utils.tls_relay import fake_bridge
 
@@ -99,14 +99,14 @@ def proton_plugin(mailbox: Mailbox) -> PluginConfig:
 
 
 def gmail_plugin(mailbox: Mailbox) -> PluginConfig:
-    """The live account's address and app password come straight from the environment."""
+    """The live account's address and sign-in (app password or OAuth) come straight from the environment."""
     return PluginConfig(
         id="gmail",
         transport=StdioTransport(
             type="stdio",
             command=sys.executable,
             args=["-m", "gmail_plugin.server"],
-            env_from={"MAILBOX_ACCOUNT": ADDRESS_ENV, "MAILBOX_PASSWORD": APP_KEY_ENV},
+            env_from=plugin_env_from(),
         ),
     )
 
@@ -119,7 +119,7 @@ TARGETS = [
     pytest.param(
         Target("gmail", gmail_plugin, mailbox=gmail_account, recipient=lambda account: account, greenmail=False),
         id="gmail",
-        marks=pytest.mark.skipif(not (GMAIL_ADDRESS and GMAIL_APP_KEY), reason="live Gmail run: set GMAIL_ADDRESS and GMAIL_APP_PASSWORD"),
+        marks=pytest.mark.skipif(not GMAIL_CONFIGURED, reason=f"live Gmail run: {NOT_CONFIGURED}"),
     ),
 ]
 

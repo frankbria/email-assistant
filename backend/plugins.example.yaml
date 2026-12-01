@@ -28,3 +28,8 @@ plugins:
       env_from:
         MAILBOX_ACCOUNT: GMAIL_ADDRESS
         MAILBOX_PASSWORD: GMAIL_APP_PASSWORD
+        # Or, where Google offers no app password, OAuth instead of MAILBOX_PASSWORD
+        # (plugins/gmail/README.md, "Signing in with OAuth"):
+        # MAILBOX_OAUTH_CLIENT_ID: GMAIL_OAUTH_CLIENT_ID
+        # MAILBOX_OAUTH_CLIENT_SECRET: GMAIL_OAUTH_CLIENT_SECRET
+        # MAILBOX_OAUTH_REFRESH_TOKEN: GMAIL_OAUTH_REFRESH_TOKEN

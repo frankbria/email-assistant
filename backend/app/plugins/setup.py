@@ -42,7 +42,9 @@ GMAIL_STEPS = (
     (
         "Create an app password and set it as GMAIL_APP_PASSWORD",
         "imap_login",
-        "Create one at myaccount.google.com/apppasswords and use it, not your Google password.",
+        "Create one at myaccount.google.com/apppasswords and use it, not your Google password. "
+        "If Google says app passwords aren't available for the account, sign in with OAuth instead "
+        "(plugins/gmail/README.md).",
     ),
     (
         "Check that IMAP is on in Gmail's settings",

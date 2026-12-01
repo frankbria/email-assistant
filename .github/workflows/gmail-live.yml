@@ -41,20 +41,30 @@ jobs:
           --health-interval 5s
           --health-retries 12
     steps:
-      # Without both secrets the Gmail tests skip, and a green run would claim a check that never ran.
-      - name: require the GMAIL_ADDRESS and GMAIL_APP_PASSWORD secrets
+      # Without the secrets the Gmail tests skip, and a green run would claim a check that never ran.
+      # Sign-in is an app password, or OAuth for accounts where Google offers no app password
+      # (plugins/gmail/README.md); with both set, the app password is used.
+      - name: require GMAIL_ADDRESS and a way to sign in
         run: |
           missing=""
           [ -n "$GMAIL_ADDRESS" ] || missing="$missing GMAIL_ADDRESS"
-          [ -n "$GMAIL_APP_PASSWORD" ] || missing="$missing GMAIL_APP_PASSWORD"
+          if [ -z "$GMAIL_APP_PASSWORD" ]; then
+            for name in GMAIL_OAUTH_CLIENT_ID GMAIL_OAUTH_CLIENT_SECRET GMAIL_OAUTH_REFRESH_TOKEN; do
+              [ -n "${!name}" ] || missing="$missing $name"
+            done
+          fi
           if [ -n "$missing" ]; then
-            echo "::error::Add the repository secret(s)$missing (Settings > Secrets and variables > Actions): a disposable Gmail address and its app password."
+            echo "::error::Add the repository secret(s)$missing (Settings > Secrets and variables > Actions): a disposable Gmail address, and its app password or the three GMAIL_OAUTH_* values (plugins/gmail/README.md)."
             exit 1
           fi
         working-directory: .
+        shell: bash
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_OAUTH_CLIENT_ID: ${{ secrets.GMAIL_OAUTH_CLIENT_ID }}
+          GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
+          GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3 # no floating major tag upstream
         with:
@@ -67,6 +77,9 @@ jobs:
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_OAUTH_CLIENT_ID: ${{ secrets.GMAIL_OAUTH_CLIENT_ID }}
+          GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
+          GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
       - name: setup checklist Auto-Expunge warning, account set to ${{ inputs.auto_expunge }} (#97)
         id: setup
         if: ${{ !cancelled() }}
@@ -75,6 +88,9 @@ jobs:
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_OAUTH_CLIENT_ID: ${{ secrets.GMAIL_OAUTH_CLIENT_ID }}
+          GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
+          GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
           GMAIL_AUTO_EXPUNGE: ${{ inputs.auto_expunge }}
       # The run to record in the issue: each suite's pytest summary line.
       - name: summary

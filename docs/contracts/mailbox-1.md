@@ -169,8 +169,8 @@ uv run pytest tests/conformance
 It runs against each entry in `TARGETS` (a plugin config, plus mail seeded on the
 GreenMail test server). The reference IMAP/SMTP plugin, `packages/imap-mailbox`, is the
 first target. Each plugin adds its own. The Gmail target needs Gmail's IMAP extensions, so it
-runs only live against a disposable account (`GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`; see
-`plugins/gmail/README.md`) and is skipped otherwise.
+runs only live against a disposable account (`GMAIL_ADDRESS`, and `GMAIL_APP_PASSWORD` or the
+three `GMAIL_OAUTH_*` values; see `plugins/gmail/README.md`) and is skipped otherwise.
 
 ## Reference plugin: `packages/imap-mailbox`
 

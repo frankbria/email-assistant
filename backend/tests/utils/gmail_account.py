@@ -1,8 +1,10 @@
 # backend/tests/utils/gmail_account.py
 """A disposable Gmail account standing in for a GreenMail mailbox, for the live conformance run.
 
-Opt in with GMAIL_ADDRESS and GMAIL_APP_PASSWORD (an app password, never your Google password).
-Use an account you can lose: the suite archives everything in its inbox before each test.
+Opt in with GMAIL_ADDRESS and either GMAIL_APP_PASSWORD (an app password, never your Google
+password) or, where Google offers no app password, GMAIL_OAUTH_CLIENT_ID, GMAIL_OAUTH_CLIENT_SECRET
+and GMAIL_OAUTH_REFRESH_TOKEN (from `gmail-oauth-token`, plugins/gmail/README.md). Use an account
+you can lose: the suite archives everything in its inbox before each test.
 """
 
 import imaplib
@@ -13,11 +15,48 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
 
+from gmail_plugin.settings import GOOGLE_TOKEN_URL
+from imap_mailbox.oauth import AccessTokens, xoauth2
+
 from tests.utils.mail_server import Mailbox, build_message
 
 ADDRESS_ENV, APP_KEY_ENV = "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"
+# The plugin's OAuth settings → the environment variables holding them.
+OAUTH_ENV = {
+    "MAILBOX_OAUTH_CLIENT_ID": "GMAIL_OAUTH_CLIENT_ID",
+    "MAILBOX_OAUTH_CLIENT_SECRET": "GMAIL_OAUTH_CLIENT_SECRET",
+    "MAILBOX_OAUTH_REFRESH_TOKEN": "GMAIL_OAUTH_REFRESH_TOKEN",
+}
 GMAIL_ADDRESS = os.environ.get(ADDRESS_ENV, "")
 GMAIL_APP_KEY = os.environ.get(APP_KEY_ENV, "")
+# An app password wins when both are set, as with the plugin's settings (which take one or the other).
+GMAIL_OAUTH = not GMAIL_APP_KEY and all(os.environ.get(name) for name in OAUTH_ENV.values())
+GMAIL_CONFIGURED = bool(GMAIL_ADDRESS and (GMAIL_APP_KEY or GMAIL_OAUTH))
+NOT_CONFIGURED = f"set {ADDRESS_ENV} and {APP_KEY_ENV}, or {ADDRESS_ENV} and {', '.join(OAUTH_ENV.values())}"
+
+
+def plugin_env_from() -> dict[str, str]:
+    """The plugin's settings → the environment variables that hold them (plugins.yaml env_from)."""
+    sign_in = OAUTH_ENV if GMAIL_OAUTH else {"MAILBOX_PASSWORD": APP_KEY_ENV}
+    return {"MAILBOX_ACCOUNT": ADDRESS_ENV, **sign_in}
+
+
+def plugin_settings() -> dict[str, str]:
+    """The same settings with their values, for tests that write their own plugins.yaml."""
+    return {setting: os.environ.get(variable, "") for setting, variable in plugin_env_from().items()}
+
+
+def oauth_tokens() -> AccessTokens | None:
+    if not GMAIL_OAUTH:
+        return None
+    return AccessTokens(
+        token_url=GOOGLE_TOKEN_URL,
+        client_id=os.environ[OAUTH_ENV["MAILBOX_OAUTH_CLIENT_ID"]],
+        client_secret=os.environ[OAUTH_ENV["MAILBOX_OAUTH_CLIENT_SECRET"]],
+        refresh_token=os.environ[OAUTH_ENV["MAILBOX_OAUTH_REFRESH_TOKEN"]],
+    )
+
+
 # The suite's folder names → Gmail's (English interface).
 FOLDERS = {"Archive": "[Gmail]/All Mail", "Sent": "[Gmail]/Sent Mail"}
 
@@ -25,12 +64,17 @@ FOLDERS = {"Archive": "[Gmail]/All Mail", "Sent": "[Gmail]/Sent Mail"}
 @dataclass
 class GmailAccount(Mailbox):
     password: str = ""
+    tokens: AccessTokens | None = None
 
     @contextmanager
     def imap(self) -> Iterator[imaplib.IMAP4]:
         connection = imaplib.IMAP4_SSL("imap.gmail.com", timeout=30)
         try:
-            connection.login(self.address, self.password)
+            if self.tokens is None:
+                connection.login(self.address, self.password)
+            else:
+                answers = iter([xoauth2(self.address, self.tokens.current()).encode()])
+                connection.authenticate("XOAUTH2", lambda _challenge: next(answers, b""))
             yield connection
         finally:
             connection.logout()
@@ -76,6 +120,6 @@ class GmailAccount(Mailbox):
 
 
 def gmail_account() -> GmailAccount:
-    account = GmailAccount(address=GMAIL_ADDRESS, password=GMAIL_APP_KEY)
+    account = GmailAccount(address=GMAIL_ADDRESS, password=GMAIL_APP_KEY, tokens=oauth_tokens())
     account.empty_inbox()
     return account

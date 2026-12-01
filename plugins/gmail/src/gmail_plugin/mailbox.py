@@ -91,10 +91,18 @@ class GmailMailbox(ImapMailbox):
     # --- plain-language failures ---------------------------------------------------------
 
     def login_rejected_message(self, protocol: str) -> str:
+        if self.settings.uses_oauth:
+            return (
+                f"Gmail rejected the {protocol} OAuth sign-in. Make the refresh token again with gmail-oauth-token, "
+                "signed in as this Gmail address (plugins/gmail/README.md)."
+            )
         return (
             f"Gmail rejected the {protocol} login. Use an app password (Google Account → Security → "
             "2-Step Verification → App passwords), not your Google password, and check that IMAP is on."
         )
+
+    def token_refused_message(self, detail: str) -> str:
+        return f"{detail} Make the refresh token again with gmail-oauth-token (plugins/gmail/README.md)."
 
     # --- refs: X-GM-MSGID ----------------------------------------------------------------
 
