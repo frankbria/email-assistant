@@ -71,6 +71,12 @@ def append_uid(response: Sequence[object]) -> tuple[str, int] | None:
     return None
 
 
+def server_text(response: Sequence[object]) -> str:
+    """The server's own words from a tagged NO/BAD response, for a message the owner can search."""
+    text = " ".join(item.decode(errors="replace") for item in response if isinstance(item, bytes)).strip()
+    return text[:200] or "no reason given"
+
+
 def probe_expunged(fetch_response: Sequence[object]) -> bool:
     """Whether the probe marked \\Deleted is gone (Auto-Expunge on) or still there, marked (off)."""
     lines = [item for item in fetch_response if isinstance(item, bytes)]
@@ -199,7 +205,7 @@ class GmailMailbox(ImapMailbox):
             trash = trash_folder(listing if status == "OK" else ())
             status, response = connection.append(f'"{trash}"', None, None, probe.as_bytes())
             if status != "OK":
-                raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't take a test message in {trash}.")
+                raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't take a test message in {trash} ({server_text(response)}).")
             self._select(connection, trash, readonly=False)
             appended = append_uid(response)
             # Only ever the UID Gmail gave this probe, in this folder's current UID numbering.

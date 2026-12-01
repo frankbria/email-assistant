@@ -15,6 +15,7 @@ from gmail_plugin.mailbox import (
     gmail_ids,
     gmail_labels,
     probe_expunged,
+    server_text,
     trash_folder,
 )
 from gmail_plugin.settings import GmailSettings
@@ -228,6 +229,12 @@ def test_the_trash_is_found_by_its_special_use_flag_whatever_its_name():
 
 def test_without_a_special_use_trash_the_english_name_is_assumed():
     assert trash_folder([b'() "." "INBOX"', b'() "." "Trash-ish"']) == "[Gmail]/Trash"
+
+
+def test_a_refused_probe_names_gmails_reason():
+    assert server_text([b"[CANNOT] Unable to append (Failure)"]) == "[CANNOT] Unable to append (Failure)"
+    assert server_text([None]) == "no reason given"
+    assert len(server_text([b"x" * 500])) == 200
 
 
 def test_the_probes_uid_comes_from_appenduid():
