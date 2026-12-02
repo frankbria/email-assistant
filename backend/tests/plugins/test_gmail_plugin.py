@@ -3,6 +3,7 @@
 # against GreenMail behind the TLS stand-in. The whole contract runs live in
 # tests/conformance with GMAIL_ADDRESS and GMAIL_APP_PASSWORD set.
 import asyncio
+import imaplib
 import os
 import sys
 from email import message_from_bytes, policy
@@ -10,6 +11,7 @@ from email.message import EmailMessage
 
 import pytest
 from gmail_plugin.mailbox import (
+    PROBE_LABEL,
     GmailMailbox,
     append_uid,
     gmail_ids,
@@ -211,8 +213,8 @@ async def test_new_mail_is_pushed_over_idle_and_no_tool_removes_mail(mailbox: Ma
 
 
 # --- setup: Gmail's Auto-Expunge setting (#97) ------------------------------------------
-# IMAP doesn't report the setting, so the plugin probes: it appends a message to the Trash, marks
-# only that message \Deleted and sees whether Gmail drops it at once. GreenMail never auto-expunges
+# IMAP doesn't report the setting, so the plugin probes: it appends a message to a label of its
+# own, marks only that message \Deleted and sees whether Gmail drops it at once. GreenMail never auto-expunges
 # (the "off" case); the "on" case is Gmail's response data here and the live run in
 # test_gmail_setup_live.py.
 
@@ -278,7 +280,7 @@ def flags_by_message_id(mailbox: Mailbox, folder: str) -> dict[str, bytes]:
     return {parsed(item[1])["Message-ID"]: item[0] for item in data if isinstance(item, tuple)}
 
 
-def test_with_auto_expunge_off_there_is_no_warning_and_only_the_probe_is_marked(mailbox: Mailbox):
+def test_with_auto_expunge_off_there_is_no_warning_and_the_probe_ends_in_the_trash(mailbox: Mailbox):
     trash = '"[Gmail]/Trash"'
     mailbox.create_folder(trash)
     in_inbox = mailbox.deliver(sender="ana@example.com", subject="keep", body="x")
@@ -292,15 +294,34 @@ def test_with_auto_expunge_off_there_is_no_warning_and_only_the_probe_is_marked(
 
     assert on_greenmail(mailbox).setup_warnings().warnings == []
 
+    # The probe ran in its own label (Gmail ignores Auto-Expunge in the Trash), then went to the
+    # Trash, and the emptied label was removed.
     trash_flags = flags_by_message_id(mailbox, trash)
     probes = [flags for message_id, flags in trash_flags.items() if message_id not in (in_trash, marked)]
     assert len(probes) == 1 and b"\\Deleted" in probes[0]
     assert b"\\Deleted" not in trash_flags[in_trash] and b"\\Deleted" in trash_flags[marked]
     assert b"\\Deleted" not in flags_by_message_id(mailbox, "INBOX")[in_inbox]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
 
 
-def test_when_the_probe_cannot_run_the_owner_is_told_to_check_the_setting(mailbox: Mailbox):
-    # No Trash folder on this server, so there's nowhere to put the probe.
+def test_a_probe_label_already_there_is_reused_and_its_other_mail_kept(mailbox: Mailbox):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    other = mailbox.append(f'"{PROBE_LABEL}"', sender="ana@example.com", subject="filed here by hand", body="x")
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+
+    # The label isn't empty, so it stays, and the owner's message in it is untouched.
+    label_flags = flags_by_message_id(mailbox, f'"{PROBE_LABEL}"')
+    assert list(label_flags) == [other] and b"\\Deleted" not in label_flags[other]
+
+
+def test_when_gmail_refuses_the_probe_the_owner_is_told_why_and_to_check_the_setting(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    def refuse(self: object, *args: object) -> tuple[str, list[bytes]]:
+        return "NO", [b"[CANNOT] Unable to append (Failure)"]
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", refuse)
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and "Auto-Expunge" in warning
+    assert "[CANNOT] Unable to append (Failure)" in warning
