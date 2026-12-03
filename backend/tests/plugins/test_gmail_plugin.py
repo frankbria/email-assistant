@@ -424,3 +424,20 @@ def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypa
     assert len(probes) == 1 and b"\\Deleted" not in probes[0]
     with mailbox.imap() as connection:
         assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+
+    def hung(self: object) -> tuple[str, list[bytes]]:
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(imaplib.IMAP4, "noop", hung)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "stopped answering" in warning
+    # Put away over a new connection: in the Trash, and the label the check made is gone.
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]

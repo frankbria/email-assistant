@@ -8,6 +8,7 @@ message out of INBOX (removes the Inbox label); restoring copies it from All Mai
 import imaplib
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from email.message import EmailMessage
 from email.utils import make_msgid
 
@@ -205,47 +206,55 @@ class GmailMailbox(ImapMailbox):
         probe["Message-ID"] = make_msgid(domain="email-assistant.invalid")
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
         message_id = str(probe["Message-ID"])
-        with self._imap() as connection:
-            made_label = False
-            uid: str | None = None
-            try:
-                if not self._folder_exists(connection, PROBE_LABEL):
-                    status, response = connection.create(f'"{PROBE_LABEL}"')
+        made_label = False
+        try:
+            with self._imap() as connection:
+                uid: str | None = None
+                try:
+                    if not self._folder_exists(connection, PROBE_LABEL):
+                        status, response = connection.create(f'"{PROBE_LABEL}"')
+                        if status != "OK":
+                            raise MailboxError(
+                                ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)})."
+                            )
+                        made_label = True
+                    status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
                     if status != "OK":
-                        raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)}).")
-                    made_label = True
-                status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
-                if status != "OK":
-                    raise MailboxError(
-                        ErrorCode.UNAVAILABLE,
-                        f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
-                    )
-                appended = append_uid(response)
-                if appended is None:
-                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
-                validity, uid = appended[0], str(appended[1])
-                # Only ever the UID Gmail gave this probe, in this label's UID numbering, checked on
-                # every open: a label deleted and made again numbers its messages afresh.
-                self._open_probe_label(connection, validity)
-                status, _ = connection.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
-                if status != "OK":
-                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail wouldn't mark the test message deleted.")
-                connection.noop()  # lets Gmail report the expunge
-                # Open the label again (never CLOSE: that expunges) so the answer doesn't hang on when
-                # Gmail tells an open session about an expunge.
-                self._open_probe_label(connection, validity)
-                status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
-                if status != "OK":
-                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
-                expunged = probe_expunged(fetched)
-            except (MailboxError, imaplib.IMAP4.error) as error:
-                # Found again by its Message-ID, never by a UID that may no longer be the probe's.
+                        raise MailboxError(
+                            ErrorCode.UNAVAILABLE,
+                            f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
+                        )
+                    appended = append_uid(response)
+                    if appended is None:
+                        raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
+                    validity, uid = appended[0], str(appended[1])
+                    # Only ever the UID Gmail gave this probe, in this label's UID numbering, checked on
+                    # every open: a label deleted and made again numbers its messages afresh.
+                    self._open_probe_label(connection, validity)
+                    status, _ = connection.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+                    if status != "OK":
+                        raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail wouldn't mark the test message deleted.")
+                    connection.noop()  # lets Gmail report the expunge
+                    # Open the label again (never CLOSE: that expunges) so the answer doesn't hang on when
+                    # Gmail tells an open session about an expunge.
+                    self._open_probe_label(connection, validity)
+                    status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
+                    if status != "OK":
+                        raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
+                    expunged = probe_expunged(fetched)
+                except (MailboxError, imaplib.IMAP4.error) as error:
+                    # Found again by its Message-ID, never by a UID that may no longer be the probe's.
+                    self._put_probe_away(connection, None, message_id, made_label)
+                    if isinstance(error, MailboxError):
+                        raise
+                    raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail refused a step of the check ({error}).") from error
+                self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
+                return expunged
+        except OSError as error:
+            # The connection broke mid-check (a timeout, a reset): put the probe away over a new one.
+            with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
                 self._put_probe_away(connection, None, message_id, made_label)
-                if isinstance(error, MailboxError):
-                    raise
-                raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail refused a step of the check ({error}).") from error
-            self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
-            return expunged
+            raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail stopped answering during the check.", restartable=True) from error
 
     def _open_probe_label(self, connection: imaplib.IMAP4, validity: str) -> None:
         self._select(connection, PROBE_LABEL, readonly=False)
