@@ -523,3 +523,29 @@ def test_a_check_that_cant_finish_says_when_its_probe_was_left_behind(mailbox: M
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and PROBE_LEFT_BEHIND in warning
+
+
+def test_a_move_gmail_answers_bad_still_falls_back_to_copying(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def bad_move(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "MOVE":
+            raise imaplib.IMAP4.error("UID command error: BAD [b'Could not parse command']")
+        return uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", bad_move)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_that_cant_be_found_again_is_reported(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    gmail = on_greenmail(mailbox)
+    # Gmail dropped the probe from the label, and All Mail is hidden from IMAP: nowhere to find it.
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+    monkeypatch.setattr(gmail, "_search", lambda *args: [])
+
+    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]

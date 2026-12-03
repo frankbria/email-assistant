@@ -214,6 +214,7 @@ class GmailMailbox(ImapMailbox):
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
         message_id = str(probe["Message-ID"])
         made_label = False
+        stored = False  # Gmail said it took the probe
         expunged: bool | None = None
         try:
             with self._imap() as connection:
@@ -232,6 +233,7 @@ class GmailMailbox(ImapMailbox):
                             ErrorCode.UNAVAILABLE,
                             f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
                         )
+                    stored = True
                     appended = append_uid(response)
                     if appended is None:
                         raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
@@ -254,16 +256,16 @@ class GmailMailbox(ImapMailbox):
                     raise  # the connection is gone: put away over a new one, below
                 except (MailboxError, imaplib.IMAP4.error) as error:
                     # Found again by its Message-ID, never by a UID that may no longer be the probe's.
-                    put_away = self._put_probe_away(connection, None, message_id, made_label)
+                    put_away = self._put_probe_away(connection, None, message_id, made_label, stored)
                     message = error.message if isinstance(error, MailboxError) else f"Gmail refused a step of the check ({error})."
                     raise MailboxError(ErrorCode.UNAVAILABLE, left_behind_note(message, put_away)) from error
-                put_away = self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
+                put_away = self._put_probe_away(connection, None if expunged else uid, message_id, made_label, stored)
                 return expunged, put_away
         except (OSError, imaplib.IMAP4.abort) as error:
             # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
             put_away = False
             with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
-                put_away = self._put_probe_away(connection, None, message_id, made_label)
+                put_away = self._put_probe_away(connection, None, message_id, made_label, stored)
             if expunged is not None:
                 return expunged, put_away  # it broke while putting the probe away: the answer still stands
             raise MailboxError(
@@ -276,14 +278,15 @@ class GmailMailbox(ImapMailbox):
         if not isinstance(current, bytes) or current.decode("ascii") != validity:
             raise MailboxError(ErrorCode.UNAVAILABLE, f"The label {PROBE_LABEL} changed while the check ran.")
 
-    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str, made_label: bool) -> bool:
+    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str, made_label: bool, stored: bool) -> bool:
         """Best effort, never expunging, and never failing the check: the probe to the Trash, then the
         label removed if this check made it and it is empty. uid is only ever given while the probe
         label is open with the UID numbering the probe was given in; otherwise the probe is found by
         its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is).
         A broken connection (a timeout, a reset, an abort) is raised, for the caller to retry over a new one.
-        False when the probe may still be outside the Trash: Gmail refused both MOVE and COPY, or a step
-        of the clean-up."""
+        False when the probe may still be outside the Trash: Gmail refused both MOVE and COPY, refused a
+        step of the clean-up, or took the probe (stored) but it can't be found again, as when All Mail is
+        hidden from IMAP."""
         try:
             status, listing = connection.list('""', "*")
             trash = trash_folder(listing if status == "OK" else ())
@@ -294,10 +297,11 @@ class GmailMailbox(ImapMailbox):
                 found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
                 uid = str(found[0]) if len(found) == 1 else None
             if uid is not None:
-                # When MOVE isn't offered or is refused, a COPY still puts the probe in the Trash.
-                moved = "MOVE" in connection.capabilities and connection.uid("MOVE", uid, f'"{trash}"')[0] == "OK"
-                if not moved and connection.uid("COPY", uid, f'"{trash}"')[0] != "OK":
+                # When MOVE isn't offered or is refused (NO, or BAD, which imaplib raises), a COPY still
+                # puts the probe in the Trash.
+                if not self._probe_moved(connection, uid, trash) and connection.uid("COPY", uid, f'"{trash}"')[0] != "OK":
                     return False  # still where it was; the label isn't empty, so it stays too
+            put_away = uid is not None or not stored
             if made_label:
                 status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
                 if status == "OK" and count and count[0] == b"0":
@@ -306,7 +310,18 @@ class GmailMailbox(ImapMailbox):
             raise
         except MailboxError, imaplib.IMAP4.error:
             return False
-        return True
+        return put_away
+
+    @staticmethod
+    def _probe_moved(connection: imaplib.IMAP4, uid: str, trash: str) -> bool:
+        if "MOVE" not in connection.capabilities:
+            return False
+        try:
+            return connection.uid("MOVE", uid, f'"{trash}"')[0] == "OK"
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error:
+            return False
 
     # --- tools ---------------------------------------------------------------------------
 
