@@ -242,6 +242,8 @@ class GmailMailbox(ImapMailbox):
                     if status != "OK":
                         raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
                     expunged = probe_expunged(fetched)
+                except imaplib.IMAP4.abort:
+                    raise  # the connection is gone: put away over a new one, below
                 except (MailboxError, imaplib.IMAP4.error) as error:
                     # Found again by its Message-ID, never by a UID that may no longer be the probe's.
                     self._put_probe_away(connection, None, message_id, made_label)
@@ -250,8 +252,8 @@ class GmailMailbox(ImapMailbox):
                     raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail refused a step of the check ({error}).") from error
                 self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
                 return expunged
-        except OSError as error:
-            # The connection broke mid-check (a timeout, a reset): put the probe away over a new one.
+        except (OSError, imaplib.IMAP4.abort) as error:
+            # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
             with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
                 self._put_probe_away(connection, None, message_id, made_label)
             raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail stopped answering during the check.", restartable=True) from error

@@ -426,12 +426,17 @@ def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypa
         assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
 
 
-def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    "broken", [TimeoutError("The read operation timed out"), imaplib.IMAP4.abort("socket error: EOF")], ids=["timeout", "abort"]
+)
+def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_away(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, broken: Exception
+):
     trash = '"[Gmail]/Trash"'
     mailbox.create_folder(trash)
 
     def hung(self: object) -> tuple[str, list[bytes]]:
-        raise TimeoutError("The read operation timed out")
+        raise broken
 
     monkeypatch.setattr(imaplib.IMAP4, "noop", hung)
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
