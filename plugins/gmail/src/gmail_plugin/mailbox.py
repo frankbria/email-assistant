@@ -207,20 +207,19 @@ class GmailMailbox(ImapMailbox):
         message_id = str(probe["Message-ID"])
         with self._imap() as connection:
             made_label = False
-            if not self._folder_exists(connection, PROBE_LABEL):
-                status, response = connection.create(f'"{PROBE_LABEL}"')
-                if status != "OK":
-                    raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)}).")
-                made_label = True
-            status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
-            if status != "OK":
-                self._put_probe_away(connection, None, message_id, made_label)
-                raise MailboxError(
-                    ErrorCode.UNAVAILABLE,
-                    f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
-                )
             uid: str | None = None
             try:
+                if not self._folder_exists(connection, PROBE_LABEL):
+                    status, response = connection.create(f'"{PROBE_LABEL}"')
+                    if status != "OK":
+                        raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)}).")
+                    made_label = True
+                status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
+                if status != "OK":
+                    raise MailboxError(
+                        ErrorCode.UNAVAILABLE,
+                        f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
+                    )
                 appended = append_uid(response)
                 if appended is None:
                     raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
@@ -238,11 +237,13 @@ class GmailMailbox(ImapMailbox):
                 status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
                 if status != "OK":
                     raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
-            except MailboxError:
+                expunged = probe_expunged(fetched)
+            except (MailboxError, imaplib.IMAP4.error) as error:
                 # Found again by its Message-ID, never by a UID that may no longer be the probe's.
                 self._put_probe_away(connection, None, message_id, made_label)
-                raise
-            expunged = probe_expunged(fetched)
+                if isinstance(error, MailboxError):
+                    raise
+                raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail refused a step of the check ({error}).") from error
             self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
             return expunged
 

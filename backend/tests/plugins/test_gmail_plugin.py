@@ -392,3 +392,35 @@ def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, m
     monkeypatch.setattr(gmail, "_search", refused)
 
     assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING]
+
+
+def test_an_imap_error_mid_check_is_a_warning_and_leaves_no_label_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+
+    def bad(self: object, *args: object) -> tuple[str, list[bytes]]:
+        raise imaplib.IMAP4.error("APPEND command error: BAD [b'Could not parse command']")
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", bad)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "Could not parse command" in warning
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def ignoring_store(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("OK", [None]) if command == "STORE" else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", ignoring_store)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "didn't mark" in warning
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
