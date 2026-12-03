@@ -29,6 +29,8 @@ AUTO_EXPUNGE_WARNING = (
     "chance to undo it. This app never deletes or expunges mail, but other apps on this account can. To be "
     f'safe, in {AUTO_EXPUNGE_SETTING} choose "Auto-Expunge off" and "Archive the message".'
 )
+PROBE_SUBJECT = "Email assistant setup check (safe to ignore)"
+PROBE_LEFT_BEHIND = f"The setup check couldn't move its test message, \"{PROBE_SUBJECT}\", to the Trash. It's safe to delete it yourself."
 LABEL_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"|\)|[^\s()"]+')
 INBOX_LABEL = "\\inbox"
 # X-GM-MSGID is an unsigned 64-bit integer.
@@ -56,6 +58,10 @@ def gmail_labels(fetch_response: list[object]) -> set[str]:
             token = re.sub(rb'\\([\\"])', rb"\1", token[1:-1])
         labels.add(token.decode(errors="replace").lower())
     return labels
+
+
+def left_behind_note(message: str, put_away: bool) -> str:
+    return message if put_away else f"{message} {PROBE_LEFT_BEHIND}"
 
 
 def trash_folder(listing: Sequence[object]) -> str:
@@ -187,22 +193,23 @@ class GmailMailbox(ImapMailbox):
 
     def setup_warnings(self) -> SetupWarnings:
         try:
-            on = self._auto_expunge_on()
+            on, put_away = self._auto_expunge_on()
         except MailboxError as error:
             return SetupWarnings(
                 warnings=[f"Couldn't check Gmail's Auto-Expunge setting: {error.message} Check it in {AUTO_EXPUNGE_SETTING}."]
             )
-        return SetupWarnings(warnings=[AUTO_EXPUNGE_WARNING] if on else [])
+        return SetupWarnings(warnings=([AUTO_EXPUNGE_WARNING] if on else []) + ([] if put_away else [PROBE_LEFT_BEHIND]))
 
-    def _auto_expunge_on(self) -> bool:
+    def _auto_expunge_on(self) -> tuple[bool, bool]:
         """IMAP doesn't report the setting, so probe it: append a message to a label of the app's own,
         mark only that message \\Deleted, and see whether Gmail drops it at once. Not in the Trash:
         Gmail kept a \\Deleted probe there with Auto-Expunge on (live check, Dec 2026). Afterwards the
         probe goes to the Trash, which Gmail empties after 30 days, and the label is removed if this
-        check made it and it is empty. Nothing is ever expunged, and no other message is touched."""
+        check made it and it is empty. Nothing is ever expunged, and no other message is touched.
+        Returns (Auto-Expunge on, probe put away)."""
         probe = EmailMessage()
         probe["From"] = probe["To"] = self.settings.account
-        probe["Subject"] = "Email assistant setup check (safe to ignore)"
+        probe["Subject"] = PROBE_SUBJECT
         probe["Message-ID"] = make_msgid(domain="email-assistant.invalid")
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
         message_id = str(probe["Message-ID"])
@@ -247,19 +254,21 @@ class GmailMailbox(ImapMailbox):
                     raise  # the connection is gone: put away over a new one, below
                 except (MailboxError, imaplib.IMAP4.error) as error:
                     # Found again by its Message-ID, never by a UID that may no longer be the probe's.
-                    self._put_probe_away(connection, None, message_id, made_label)
-                    if isinstance(error, MailboxError):
-                        raise
-                    raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail refused a step of the check ({error}).") from error
-                self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
-                return expunged
+                    put_away = self._put_probe_away(connection, None, message_id, made_label)
+                    message = error.message if isinstance(error, MailboxError) else f"Gmail refused a step of the check ({error})."
+                    raise MailboxError(ErrorCode.UNAVAILABLE, left_behind_note(message, put_away)) from error
+                put_away = self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
+                return expunged, put_away
         except (OSError, imaplib.IMAP4.abort) as error:
             # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
+            put_away = False
             with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
-                self._put_probe_away(connection, None, message_id, made_label)
+                put_away = self._put_probe_away(connection, None, message_id, made_label)
             if expunged is not None:
-                return expunged  # it broke while putting the probe away: the answer still stands
-            raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail stopped answering during the check.", restartable=True) from error
+                return expunged, put_away  # it broke while putting the probe away: the answer still stands
+            raise MailboxError(
+                ErrorCode.UNAVAILABLE, left_behind_note("Gmail stopped answering during the check.", put_away), restartable=True
+            ) from error
 
     def _open_probe_label(self, connection: imaplib.IMAP4, validity: str) -> None:
         self._select(connection, PROBE_LABEL, readonly=False)
@@ -267,12 +276,14 @@ class GmailMailbox(ImapMailbox):
         if not isinstance(current, bytes) or current.decode("ascii") != validity:
             raise MailboxError(ErrorCode.UNAVAILABLE, f"The label {PROBE_LABEL} changed while the check ran.")
 
-    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str, made_label: bool) -> None:
+    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str, made_label: bool) -> bool:
         """Best effort, never expunging, and never failing the check: the probe to the Trash, then the
         label removed if this check made it and it is empty. uid is only ever given while the probe
         label is open with the UID numbering the probe was given in; otherwise the probe is found by
         its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is).
-        A broken connection (a timeout, a reset, an abort) is raised, for the caller to retry over a new one."""
+        A broken connection (a timeout, a reset, an abort) is raised, for the caller to retry over a new one.
+        False when the probe may still be outside the Trash: Gmail refused both MOVE and COPY, or a step
+        of the clean-up."""
         try:
             status, listing = connection.list('""', "*")
             trash = trash_folder(listing if status == "OK" else ())
@@ -285,8 +296,8 @@ class GmailMailbox(ImapMailbox):
             if uid is not None:
                 # When MOVE isn't offered or is refused, a COPY still puts the probe in the Trash.
                 moved = "MOVE" in connection.capabilities and connection.uid("MOVE", uid, f'"{trash}"')[0] == "OK"
-                if not moved:
-                    connection.uid("COPY", uid, f'"{trash}"')
+                if not moved and connection.uid("COPY", uid, f'"{trash}"')[0] != "OK":
+                    return False  # still where it was; the label isn't empty, so it stays too
             if made_label:
                 status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
                 if status == "OK" and count and count[0] == b"0":
@@ -294,7 +305,8 @@ class GmailMailbox(ImapMailbox):
         except imaplib.IMAP4.abort:
             raise
         except MailboxError, imaplib.IMAP4.error:
-            pass
+            return False
+        return True
 
     # --- tools ---------------------------------------------------------------------------
 

@@ -14,6 +14,7 @@ from gmail_plugin import mailbox as gmail_mailbox
 from gmail_plugin.mailbox import (
     AUTO_EXPUNGE_WARNING,
     PROBE_LABEL,
+    PROBE_LEFT_BEHIND,
     GmailMailbox,
     append_uid,
     gmail_ids,
@@ -391,7 +392,8 @@ def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, m
     monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
     monkeypatch.setattr(gmail, "_search", refused)
 
-    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING]
+    # The answer still stands, and the owner hears the test message may not be in the Trash.
+    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
 
 
 def test_an_imap_error_mid_check_is_a_warning_and_leaves_no_label_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
@@ -491,3 +493,33 @@ def test_a_refused_move_falls_back_to_copying_the_probe_to_the_trash(mailbox: Ma
     assert on_greenmail(mailbox).setup_warnings().warnings == []
     # The probe still reached the Trash.
     assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_gmail_wont_move_or_copy_to_the_trash_is_reported(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def refusing(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("NO", [b"[CANNOT] Refused"]) if command in ("MOVE", "COPY") else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing)
+
+    # Auto-Expunge is off, but the owner hears that the test message wasn't put away.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert flags_by_message_id(mailbox, trash) == {}
+
+
+def test_a_check_that_cant_finish_says_when_its_probe_was_left_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    uid = imaplib.IMAP4.uid
+
+    def refusing(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "STORE":
+            return ("NO", [b"Refused"])
+        return ("NO", [b"[CANNOT] Refused"]) if command in ("MOVE", "COPY") else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and PROBE_LEFT_BEHIND in warning
