@@ -446,3 +446,33 @@ def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_aw
     assert len(flags_by_message_id(mailbox, trash)) == 1
     with mailbox.imap() as connection:
         assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+@pytest.mark.parametrize(
+    "broken", [TimeoutError("The read operation timed out"), imaplib.IMAP4.abort("socket error: EOF")], ids=["timeout", "abort"]
+)
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+def test_a_connection_that_breaks_while_putting_the_probe_away_keeps_the_answer(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, broken: Exception, on: bool
+):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    listing = imaplib.IMAP4.list
+    calls: list[tuple[object, ...]] = []
+
+    def breaks_once(self: imaplib.IMAP4, *args: str) -> tuple[str, list[object]]:
+        if args == ('""', "*"):  # only clean-up lists every folder
+            calls.append(args)
+            if len(calls) == 1:
+                raise broken
+        return listing(self, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "list", breaks_once)
+    if on:  # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
+        monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == ([AUTO_EXPUNGE_WARNING] if on else [])
+    # Put away over a new connection all the same.
+    assert len(calls) == 2
+    if not on:
+        assert len(flags_by_message_id(mailbox, trash)) == 1

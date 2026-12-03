@@ -207,6 +207,7 @@ class GmailMailbox(ImapMailbox):
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
         message_id = str(probe["Message-ID"])
         made_label = False
+        expunged: bool | None = None
         try:
             with self._imap() as connection:
                 uid: str | None = None
@@ -256,6 +257,8 @@ class GmailMailbox(ImapMailbox):
             # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
             with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
                 self._put_probe_away(connection, None, message_id, made_label)
+            if expunged is not None:
+                return expunged  # it broke while putting the probe away: the answer still stands
             raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail stopped answering during the check.", restartable=True) from error
 
     def _open_probe_label(self, connection: imaplib.IMAP4, validity: str) -> None:
@@ -268,7 +271,8 @@ class GmailMailbox(ImapMailbox):
         """Best effort, never expunging, and never failing the check: the probe to the Trash, then the
         label removed if this check made it and it is empty. uid is only ever given while the probe
         label is open with the UID numbering the probe was given in; otherwise the probe is found by
-        its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is)."""
+        its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is).
+        A broken connection (a timeout, a reset, an abort) is raised, for the caller to retry over a new one."""
         try:
             if "MOVE" not in connection.capabilities:
                 return
@@ -286,6 +290,8 @@ class GmailMailbox(ImapMailbox):
                 status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
                 if status == "OK" and count and count[0] == b"0":
                     connection.delete(f'"{PROBE_LABEL}"')
+        except imaplib.IMAP4.abort:
+            raise
         except MailboxError, imaplib.IMAP4.error:
             pass
 
