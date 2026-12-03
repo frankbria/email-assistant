@@ -3,18 +3,24 @@
 # against GreenMail behind the TLS stand-in. The whole contract runs live in
 # tests/conformance with GMAIL_ADDRESS and GMAIL_APP_PASSWORD set.
 import asyncio
+import imaplib
 import os
 import sys
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 
 import pytest
+from gmail_plugin import mailbox as gmail_mailbox
 from gmail_plugin.mailbox import (
+    AUTO_EXPUNGE_WARNING,
+    PROBE_LABEL,
+    PROBE_LEFT_BEHIND,
     GmailMailbox,
     append_uid,
     gmail_ids,
     gmail_labels,
     probe_expunged,
+    server_text,
     trash_folder,
 )
 from gmail_plugin.settings import GmailSettings
@@ -210,8 +216,8 @@ async def test_new_mail_is_pushed_over_idle_and_no_tool_removes_mail(mailbox: Ma
 
 
 # --- setup: Gmail's Auto-Expunge setting (#97) ------------------------------------------
-# IMAP doesn't report the setting, so the plugin probes: it appends a message to the Trash, marks
-# only that message \Deleted and sees whether Gmail drops it at once. GreenMail never auto-expunges
+# IMAP doesn't report the setting, so the plugin probes: it appends a message to a label of its
+# own, marks only that message \Deleted and sees whether Gmail drops it at once. GreenMail never auto-expunges
 # (the "off" case); the "on" case is Gmail's response data here and the live run in
 # test_gmail_setup_live.py.
 
@@ -230,6 +236,12 @@ def test_without_a_special_use_trash_the_english_name_is_assumed():
     assert trash_folder([b'() "." "INBOX"', b'() "." "Trash-ish"']) == "[Gmail]/Trash"
 
 
+def test_a_refused_probe_names_gmails_reason():
+    assert server_text([b"[CANNOT] Unable to append (Failure)"]) == "[CANNOT] Unable to append (Failure)"
+    assert server_text([None]) == "no reason given"
+    assert len(server_text([b"x" * 500])) == 200
+
+
 def test_the_probes_uid_comes_from_appenduid():
     assert append_uid([b"[APPENDUID 663 4521] (Success)"]) == ("663", 4521)
     assert append_uid([b"APPEND completed."]) is None
@@ -241,12 +253,18 @@ def test_the_probes_uid_comes_from_appenduid():
     ids=["gone", "kept", "kept-seen"],
 )
 def test_a_probe_gmail_drops_at_once_means_auto_expunge_is_on(response: list[object], expunged: bool):
-    assert probe_expunged(response) is expunged
+    assert probe_expunged(response, "42") is expunged
 
 
 def test_a_probe_that_kept_no_deleted_flag_tells_nothing():
     with pytest.raises(MailboxError):
-        probe_expunged([b"5 (UID 42 FLAGS (\\Seen))"])
+        probe_expunged([b"5 (UID 42 FLAGS (\\Seen))"], "42")
+
+
+def test_another_messages_flags_in_the_same_answer_dont_count():
+    # The probe is gone, and Gmail reports another message in the label marked deleted meanwhile.
+    assert probe_expunged([b"3 (FLAGS (\\Deleted) UID 17)"], "42") is True
+    assert probe_expunged([b"3 (FLAGS (\\Deleted) UID 17)", b"5 (UID 42 FLAGS (\\Deleted))"], "42") is False
 
 
 def on_greenmail(mailbox: Mailbox) -> GmailMailbox:
@@ -271,7 +289,7 @@ def flags_by_message_id(mailbox: Mailbox, folder: str) -> dict[str, bytes]:
     return {parsed(item[1])["Message-ID"]: item[0] for item in data if isinstance(item, tuple)}
 
 
-def test_with_auto_expunge_off_there_is_no_warning_and_only_the_probe_is_marked(mailbox: Mailbox):
+def test_with_auto_expunge_off_there_is_no_warning_and_the_probe_ends_in_the_trash(mailbox: Mailbox):
     trash = '"[Gmail]/Trash"'
     mailbox.create_folder(trash)
     in_inbox = mailbox.deliver(sender="ana@example.com", subject="keep", body="x")
@@ -285,15 +303,314 @@ def test_with_auto_expunge_off_there_is_no_warning_and_only_the_probe_is_marked(
 
     assert on_greenmail(mailbox).setup_warnings().warnings == []
 
+    # The probe ran in its own label (Gmail ignores Auto-Expunge in the Trash), then went to the
+    # Trash, and the emptied label was removed.
     trash_flags = flags_by_message_id(mailbox, trash)
     probes = [flags for message_id, flags in trash_flags.items() if message_id not in (in_trash, marked)]
     assert len(probes) == 1 and b"\\Deleted" in probes[0]
     assert b"\\Deleted" not in trash_flags[in_trash] and b"\\Deleted" in trash_flags[marked]
     assert b"\\Deleted" not in flags_by_message_id(mailbox, "INBOX")[in_inbox]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
 
 
-def test_when_the_probe_cannot_run_the_owner_is_told_to_check_the_setting(mailbox: Mailbox):
-    # No Trash folder on this server, so there's nowhere to put the probe.
+def test_a_probe_label_already_there_is_reused_and_its_other_mail_kept(mailbox: Mailbox):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    other = mailbox.append(f'"{PROBE_LABEL}"', sender="ana@example.com", subject="filed here by hand", body="x")
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+
+    # The label isn't empty, so it stays, and the owner's message in it is untouched.
+    label_flags = flags_by_message_id(mailbox, f'"{PROBE_LABEL}"')
+    assert list(label_flags) == [other] and b"\\Deleted" not in label_flags[other]
+
+
+def test_when_gmail_refuses_the_probe_the_owner_is_told_why_and_to_check_the_setting(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    def refuse(self: object, *args: object) -> tuple[str, list[bytes]]:
+        return "NO", [b"[CANNOT] Unable to append (Failure)"]
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", refuse)
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and "Auto-Expunge" in warning
+    assert "[CANNOT] Unable to append (Failure)" in warning
+
+
+def test_an_empty_probe_label_the_owner_already_had_is_kept(mailbox: Mailbox):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    mailbox.create_folder(f'"{PROBE_LABEL}"')
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+
+    # Only a label the check made itself is removed.
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] != [None]
+    assert flags_by_message_id(mailbox, f'"{PROBE_LABEL}"') == {}
+
+
+def test_a_probe_gmail_took_without_saying_where_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    append = imaplib.IMAP4.append
+
+    def without_appenduid(self: imaplib.IMAP4, *args: object) -> tuple[str, list[bytes]]:
+        status, _ = append(self, *args)  # type: ignore[arg-type]
+        return status, [b"APPEND completed"]
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", without_appenduid)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "didn't say where" in warning
+    # Found again by its Message-ID and moved to the Trash, unmarked; the label it made is gone.
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+def test_a_probe_label_renumbered_mid_check_is_not_trusted(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    response = imaplib.IMAP4.response
+
+    def renumbered(self: imaplib.IMAP4, code: str) -> tuple[str, list[object]]:
+        typ, data = response(self, code)
+        return (typ, [b"999999"]) if code == "UIDVALIDITY" else (typ, data)
+
+    monkeypatch.setattr(imaplib.IMAP4, "response", renumbered)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "changed while the check ran" in warning
+    # Nothing was marked by a UID that may not be the probe's; the probe still went to the Trash.
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+
+
+def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    mailbox.create_folder('"[Gmail]/All Mail"')  # where clean-up looks for a dropped probe
+    gmail = on_greenmail(mailbox)
+
+    def refused(*args: object) -> list[int]:
+        raise MailboxError(ErrorCode.INTERNAL, "IMAP SEARCH failed")
+
+    # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
+    monkeypatch.setattr(gmail, "_search", refused)
+
+    # The answer still stands, and the owner hears the test message may not be in the Trash.
+    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
+
+
+def test_an_imap_error_mid_check_is_a_warning_and_leaves_no_label_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+
+    def bad(self: object, *args: object) -> tuple[str, list[bytes]]:
+        raise imaplib.IMAP4.error("APPEND command error: BAD [b'Could not parse command']")
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", bad)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "Could not parse command" in warning
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def ignoring_store(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("OK", [None]) if command == "STORE" else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", ignoring_store)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "didn't mark" in warning
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+@pytest.mark.parametrize(
+    "broken", [TimeoutError("The read operation timed out"), imaplib.IMAP4.abort("socket error: EOF")], ids=["timeout", "abort"]
+)
+def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_away(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, broken: Exception
+):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+
+    def hung(self: object) -> tuple[str, list[bytes]]:
+        raise broken
+
+    monkeypatch.setattr(imaplib.IMAP4, "noop", hung)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "stopped answering" in warning
+    # Put away over a new connection: in the Trash, and the label the check made is gone.
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+@pytest.mark.parametrize(
+    "broken", [TimeoutError("The read operation timed out"), imaplib.IMAP4.abort("socket error: EOF")], ids=["timeout", "abort"]
+)
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+def test_a_connection_that_breaks_while_putting_the_probe_away_keeps_the_answer(
+    mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch, broken: Exception, on: bool
+):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    listing = imaplib.IMAP4.list
+    calls: list[tuple[object, ...]] = []
+
+    def breaks_once(self: imaplib.IMAP4, *args: str) -> tuple[str, list[object]]:
+        if args == ('""', "*"):  # only clean-up lists every folder
+            calls.append(args)
+            if len(calls) == 1:
+                raise broken
+        return listing(self, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "list", breaks_once)
+    if on:  # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
+        monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == ([AUTO_EXPUNGE_WARNING] if on else [])
+    # Put away over a new connection all the same.
+    assert len(calls) == 2
+    if not on:
+        assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_refused_move_falls_back_to_copying_the_probe_to_the_trash(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def refusing_move(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("NO", [b"[CANNOT] Move refused"]) if command == "MOVE" else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing_move)
+
+    # GreenMail's COPY keeps the source, so the probe is also still in the label: say so.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    # The probe still reached the Trash.
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_gmail_wont_move_or_copy_to_the_trash_is_reported(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def refusing(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("NO", [b"[CANNOT] Refused"]) if command in ("MOVE", "COPY") else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing)
+
+    # Auto-Expunge is off, but the owner hears that the test message wasn't put away.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert flags_by_message_id(mailbox, trash) == {}
+
+
+def test_a_check_that_cant_finish_says_when_its_probe_was_left_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    uid = imaplib.IMAP4.uid
+
+    def refusing(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "STORE":
+            return ("NO", [b"Refused"])
+        return ("NO", [b"[CANNOT] Refused"]) if command in ("MOVE", "COPY") else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and PROBE_LEFT_BEHIND in warning
+
+
+def test_a_move_gmail_answers_bad_still_falls_back_to_copying(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def bad_move(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "MOVE":
+            raise imaplib.IMAP4.error("UID command error: BAD [b'Could not parse command']")
+        return uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", bad_move)
+
+    # GreenMail's COPY keeps the source, so the probe is also still in the label: say so.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_that_cant_be_found_again_is_reported(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    gmail = on_greenmail(mailbox)
+    # Gmail dropped the probe from the label, and All Mail is hidden from IMAP: nowhere to find it.
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
+    monkeypatch.setattr(gmail, "_search", lambda *args: [])
+
+    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
+
+
+def test_a_move_whose_answer_is_lost_is_found_in_the_trash(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def lost_answer(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        answer = uid(self, command, *args)
+        if command == "MOVE":  # Gmail moved it; the connection dropped before the OK arrived.
+            raise imaplib.IMAP4.abort("socket error: EOF")
+        return answer
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", lost_answer)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_whose_append_answer_is_lost_counts_as_taken(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    gmail = on_greenmail(mailbox)
+    append = imaplib.IMAP4.append
+
+    def lost_answer(self: imaplib.IMAP4, *args: object) -> tuple[str, list[object]]:
+        append(self, *args)  # Gmail took it; the connection dropped before the answer arrived.
+        raise imaplib.IMAP4.abort("socket error: EOF")
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", lost_answer)
+    # And the retry can't find it (dropped from the label, All Mail hidden from IMAP).
+    monkeypatch.setattr(gmail, "_search", lambda *args: [])
+    [warning] = gmail.setup_warnings().warnings
+
+    assert "stopped answering" in warning and PROBE_LEFT_BEHIND in warning
+
+
+def test_a_copy_in_the_trash_doesnt_hide_a_probe_left_in_the_label(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+    copies: list[str] = []
+
+    def lost_copy_answer(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "MOVE":
+            return ("NO", [b"[CANNOT] Move refused"])
+        answer = uid(self, command, *args)
+        if command == "COPY":
+            copies.append(args[0])
+            if len(copies) == 1:  # copied (GreenMail keeps the source); the answer is lost
+                raise imaplib.IMAP4.abort("socket error: EOF")
+        return answer
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", lost_copy_answer)
+
+    # The retry finds the probe still in the label, not just the copy in the Trash.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert len(copies) == 2
