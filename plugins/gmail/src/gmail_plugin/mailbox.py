@@ -197,61 +197,85 @@ class GmailMailbox(ImapMailbox):
         """IMAP doesn't report the setting, so probe it: append a message to a label of the app's own,
         mark only that message \\Deleted, and see whether Gmail drops it at once. Not in the Trash:
         Gmail kept a \\Deleted probe there with Auto-Expunge on (live check, Dec 2026). Afterwards the
-        probe goes to the Trash, which Gmail empties after 30 days, and the empty label is removed.
-        Nothing is ever expunged, and no other message is touched."""
+        probe goes to the Trash, which Gmail empties after 30 days, and the label is removed if this
+        check made it and it is empty. Nothing is ever expunged, and no other message is touched."""
         probe = EmailMessage()
         probe["From"] = probe["To"] = self.settings.account
         probe["Subject"] = "Email assistant setup check (safe to ignore)"
         probe["Message-ID"] = make_msgid(domain="email-assistant.invalid")
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
+        message_id = str(probe["Message-ID"])
         with self._imap() as connection:
+            made_label = False
             if not self._folder_exists(connection, PROBE_LABEL):
                 status, response = connection.create(f'"{PROBE_LABEL}"')
                 if status != "OK":
                     raise MailboxError(ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)}).")
+                made_label = True
             status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
             if status != "OK":
+                self._put_probe_away(connection, None, message_id, made_label)
                 raise MailboxError(
                     ErrorCode.UNAVAILABLE,
                     f"Gmail wouldn't take a test message in {PROBE_LABEL} ({server_text(response)}).",
                 )
-            self._select(connection, PROBE_LABEL, readonly=False)
-            appended = append_uid(response)
-            # Only ever the UID Gmail gave this probe, in this folder's current UID numbering.
-            validity = connection.response("UIDVALIDITY")[1][0]
-            if appended is None or not isinstance(validity, bytes) or appended[0] != validity.decode("ascii"):
-                raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
-            uid = str(appended[1])
-            status, _ = connection.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
-            if status != "OK":
-                raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail wouldn't mark the test message deleted.")
-            connection.noop()  # lets Gmail report the expunge
-            # Open the label again (never CLOSE: that expunges) so the answer doesn't hang on when
-            # Gmail tells an open session about an expunge.
-            self._select(connection, PROBE_LABEL, readonly=False)
-            status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
-            if status != "OK":
-                raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
+            uid: str | None = None
+            try:
+                appended = append_uid(response)
+                if appended is None:
+                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't say where it put the test message.")
+                validity, uid = appended[0], str(appended[1])
+                # Only ever the UID Gmail gave this probe, in this label's UID numbering, checked on
+                # every open: a label deleted and made again numbers its messages afresh.
+                self._open_probe_label(connection, validity)
+                status, _ = connection.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+                if status != "OK":
+                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail wouldn't mark the test message deleted.")
+                connection.noop()  # lets Gmail report the expunge
+                # Open the label again (never CLOSE: that expunges) so the answer doesn't hang on when
+                # Gmail tells an open session about an expunge.
+                self._open_probe_label(connection, validity)
+                status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
+                if status != "OK":
+                    raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
+            except MailboxError:
+                # Found again by its Message-ID, never by a UID that may no longer be the probe's.
+                self._put_probe_away(connection, None, message_id, made_label)
+                raise
             expunged = probe_expunged(fetched)
-            self._put_probe_away(connection, None if expunged else uid, str(probe["Message-ID"]))
+            self._put_probe_away(connection, None if expunged else uid, message_id, made_label)
             return expunged
 
-    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str) -> None:
-        """Best effort, never expunging: the probe to the Trash, then the label, once empty, removed.
-        A probe Gmail dropped from the label is still in All Mail (or already in the Trash)."""
-        if "MOVE" not in connection.capabilities:
-            return
-        status, listing = connection.list('""', "*")
-        trash = trash_folder(listing if status == "OK" else ())
-        if uid is None and self._folder_exists(connection, self.folders.archive):
-            self._select(connection, self.folders.archive, readonly=False)
-            found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
-            uid = str(found[0]) if len(found) == 1 else None
-        if uid is not None:
-            connection.uid("MOVE", uid, f'"{trash}"')
-        status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
-        if status == "OK" and count and count[0] == b"0":
-            connection.delete(f'"{PROBE_LABEL}"')
+    def _open_probe_label(self, connection: imaplib.IMAP4, validity: str) -> None:
+        self._select(connection, PROBE_LABEL, readonly=False)
+        current = connection.response("UIDVALIDITY")[1][0]
+        if not isinstance(current, bytes) or current.decode("ascii") != validity:
+            raise MailboxError(ErrorCode.UNAVAILABLE, f"The label {PROBE_LABEL} changed while the check ran.")
+
+    def _put_probe_away(self, connection: imaplib.IMAP4, uid: str | None, message_id: str, made_label: bool) -> None:
+        """Best effort, never expunging, and never failing the check: the probe to the Trash, then the
+        label removed if this check made it and it is empty. uid is only ever given while the probe
+        label is open with the UID numbering the probe was given in; otherwise the probe is found by
+        its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is)."""
+        try:
+            if "MOVE" not in connection.capabilities:
+                return
+            status, listing = connection.list('""', "*")
+            trash = trash_folder(listing if status == "OK" else ())
+            for folder in (PROBE_LABEL, self.folders.archive):
+                if uid is not None or not self._folder_exists(connection, folder):
+                    continue
+                self._select(connection, folder, readonly=False)
+                found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
+                uid = str(found[0]) if len(found) == 1 else None
+            if uid is not None:
+                connection.uid("MOVE", uid, f'"{trash}"')
+            if made_label:
+                status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
+                if status == "OK" and count and count[0] == b"0":
+                    connection.delete(f'"{PROBE_LABEL}"')
+        except MailboxError, imaplib.IMAP4.error:
+            pass
 
     # --- tools ---------------------------------------------------------------------------
 

@@ -10,7 +10,9 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage
 
 import pytest
+from gmail_plugin import mailbox as gmail_mailbox
 from gmail_plugin.mailbox import (
+    AUTO_EXPUNGE_WARNING,
     PROBE_LABEL,
     GmailMailbox,
     append_uid,
@@ -325,3 +327,68 @@ def test_when_gmail_refuses_the_probe_the_owner_is_told_why_and_to_check_the_set
 
     assert "couldn't check" in warning.lower() and "Auto-Expunge" in warning
     assert "[CANNOT] Unable to append (Failure)" in warning
+
+
+def test_an_empty_probe_label_the_owner_already_had_is_kept(mailbox: Mailbox):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    mailbox.create_folder(f'"{PROBE_LABEL}"')
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+
+    # Only a label the check made itself is removed.
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] != [None]
+    assert flags_by_message_id(mailbox, f'"{PROBE_LABEL}"') == {}
+
+
+def test_a_probe_gmail_took_without_saying_where_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    append = imaplib.IMAP4.append
+
+    def without_appenduid(self: imaplib.IMAP4, *args: object) -> tuple[str, list[bytes]]:
+        status, _ = append(self, *args)  # type: ignore[arg-type]
+        return status, [b"APPEND completed"]
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", without_appenduid)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "didn't say where" in warning
+    # Found again by its Message-ID and moved to the Trash, unmarked; the label it made is gone.
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+
+
+def test_a_probe_label_renumbered_mid_check_is_not_trusted(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    response = imaplib.IMAP4.response
+
+    def renumbered(self: imaplib.IMAP4, code: str) -> tuple[str, list[object]]:
+        typ, data = response(self, code)
+        return (typ, [b"999999"]) if code == "UIDVALIDITY" else (typ, data)
+
+    monkeypatch.setattr(imaplib.IMAP4, "response", renumbered)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "couldn't check" in warning.lower() and "changed while the check ran" in warning
+    # Nothing was marked by a UID that may not be the probe's; the probe still went to the Trash.
+    probes = list(flags_by_message_id(mailbox, trash).values())
+    assert len(probes) == 1 and b"\\Deleted" not in probes[0]
+
+
+def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    mailbox.create_folder('"[Gmail]/All Mail"')  # where clean-up looks for a dropped probe
+    gmail = on_greenmail(mailbox)
+
+    def refused(*args: object) -> list[int]:
+        raise MailboxError(ErrorCode.INTERNAL, "IMAP SEARCH failed")
+
+    # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+    monkeypatch.setattr(gmail, "_search", refused)
+
+    assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING]

@@ -96,8 +96,8 @@ the owner checks setup) appends one probe message to a label of its own, **Email
 check**, marks only that message deleted, and sees whether Gmail drops it at once. If it does,
 Auto-Expunge is on and the checklist warns. The probe can't run in the Trash: Gmail keeps a
 deleted-marked message there even with Auto-Expunge on. Afterwards the probe moves to the Trash,
-which Gmail empties after 30 days, and the label is removed once it's empty. No other message is
-touched, and the plugin still never issues `EXPUNGE`. The Trash is found by its SPECIAL-USE flag,
+which Gmail empties after 30 days, even when the check can't finish, and the label is removed if
+the check made it and it's empty (a label you made yourself stays). No other message is touched, and the plugin still never issues `EXPUNGE`. The Trash is found by its SPECIAL-USE flag,
 so other interface languages work.
 
 Live check (GreenMail has no such setting), against an account whose setting you know:
