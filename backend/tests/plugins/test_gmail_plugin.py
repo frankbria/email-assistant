@@ -490,7 +490,8 @@ def test_a_refused_move_falls_back_to_copying_the_probe_to_the_trash(mailbox: Ma
 
     monkeypatch.setattr(imaplib.IMAP4, "uid", refusing_move)
 
-    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    # GreenMail's COPY keeps the source, so the probe is also still in the label: say so.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
     # The probe still reached the Trash.
     assert len(flags_by_message_id(mailbox, trash)) == 1
 
@@ -537,7 +538,8 @@ def test_a_move_gmail_answers_bad_still_falls_back_to_copying(mailbox: Mailbox, 
 
     monkeypatch.setattr(imaplib.IMAP4, "uid", bad_move)
 
-    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    # GreenMail's COPY keeps the source, so the probe is also still in the label: say so.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
     assert len(flags_by_message_id(mailbox, trash)) == 1
 
 
@@ -549,3 +551,37 @@ def test_a_probe_that_cant_be_found_again_is_reported(mailbox: Mailbox, monkeypa
     monkeypatch.setattr(gmail, "_search", lambda *args: [])
 
     assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
+
+
+def test_a_move_whose_answer_is_lost_is_found_in_the_trash(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def lost_answer(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        answer = uid(self, command, *args)
+        if command == "MOVE":  # Gmail moved it; the connection dropped before the OK arrived.
+            raise imaplib.IMAP4.abort("socket error: EOF")
+        return answer
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", lost_answer)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_probe_whose_append_answer_is_lost_counts_as_taken(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    mailbox.create_folder('"[Gmail]/Trash"')
+    gmail = on_greenmail(mailbox)
+    append = imaplib.IMAP4.append
+
+    def lost_answer(self: imaplib.IMAP4, *args: object) -> tuple[str, list[object]]:
+        append(self, *args)  # Gmail took it; the connection dropped before the answer arrived.
+        raise imaplib.IMAP4.abort("socket error: EOF")
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", lost_answer)
+    # And the retry can't find it (dropped from the label, All Mail hidden from IMAP).
+    monkeypatch.setattr(gmail, "_search", lambda *args: [])
+    [warning] = gmail.setup_warnings().warnings
+
+    assert "stopped answering" in warning and PROBE_LEFT_BEHIND in warning

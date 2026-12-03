@@ -214,7 +214,7 @@ class GmailMailbox(ImapMailbox):
         probe.set_content("The email assistant's setup checklist added this to test Gmail's Auto-Expunge setting.")
         message_id = str(probe["Message-ID"])
         made_label = False
-        stored = False  # Gmail said it took the probe
+        sent = stored = False  # the probe was sent to Gmail; Gmail said it took it
         expunged: bool | None = None
         try:
             with self._imap() as connection:
@@ -227,6 +227,7 @@ class GmailMailbox(ImapMailbox):
                                 ErrorCode.UNAVAILABLE, f"Gmail wouldn't make the label {PROBE_LABEL} ({server_text(response)})."
                             )
                         made_label = True
+                    sent = True
                     status, response = connection.append(f'"{PROBE_LABEL}"', None, None, probe.as_bytes())
                     if status != "OK":
                         raise MailboxError(
@@ -264,8 +265,9 @@ class GmailMailbox(ImapMailbox):
         except (OSError, imaplib.IMAP4.abort) as error:
             # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
             put_away = False
+            # Sent but unanswered counts as taken: Gmail may have stored it before the answer was lost.
             with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
-                put_away = self._put_probe_away(connection, None, message_id, made_label, stored)
+                put_away = self._put_probe_away(connection, None, message_id, made_label, sent)
             if expunged is not None:
                 return expunged, put_away  # it broke while putting the probe away: the answer still stands
             raise MailboxError(
@@ -290,18 +292,20 @@ class GmailMailbox(ImapMailbox):
         try:
             status, listing = connection.list('""', "*")
             trash = trash_folder(listing if status == "OK" else ())
-            for folder in (PROBE_LABEL, self.folders.archive):
-                if uid is not None or not self._folder_exists(connection, folder):
-                    continue
-                self._select(connection, folder, readonly=False)
-                found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
-                uid = str(found[0]) if len(found) == 1 else None
+            # Already there when a MOVE went through but its answer was lost with the connection.
+            in_trash = uid is None and self._find_probe(connection, trash, message_id) is not None
+            for folder in () if in_trash else (PROBE_LABEL, self.folders.archive):
+                if uid is None:
+                    uid = self._find_probe(connection, folder, message_id)
             if uid is not None:
                 # When MOVE isn't offered or is refused (NO, or BAD, which imaplib raises), a COPY still
-                # puts the probe in the Trash.
-                if not self._probe_moved(connection, uid, trash) and connection.uid("COPY", uid, f'"{trash}"')[0] != "OK":
+                # puts the probe in the Trash. A copy can leave the probe where it was too, so look.
+                if not self._probe_moved(connection, uid, trash) and (
+                    connection.uid("COPY", uid, f'"{trash}"')[0] != "OK"
+                    or self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
+                ):
                     return False  # still where it was; the label isn't empty, so it stays too
-            put_away = uid is not None or not stored
+            put_away = in_trash or uid is not None or not stored
             if made_label:
                 status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
                 if status == "OK" and count and count[0] == b"0":
@@ -311,6 +315,14 @@ class GmailMailbox(ImapMailbox):
         except MailboxError, imaplib.IMAP4.error:
             return False
         return put_away
+
+    def _find_probe(self, connection: imaplib.IMAP4, folder: str, message_id: str) -> str | None:
+        """The probe's UID in folder, which is left open, or None if it isn't there (or the folder isn't)."""
+        if not self._folder_exists(connection, folder):
+            return None
+        self._select(connection, folder, readonly=False)
+        found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
+        return str(found[0]) if len(found) == 1 else None
 
     @staticmethod
     def _probe_moved(connection: imaplib.IMAP4, uid: str, trash: str) -> bool:
