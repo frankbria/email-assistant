@@ -86,9 +86,16 @@ def server_text(response: Sequence[object]) -> str:
     return text[:200] or "no reason given"
 
 
-def probe_expunged(fetch_response: Sequence[object]) -> bool:
-    """Whether the probe marked \\Deleted is gone (Auto-Expunge on) or still there, marked (off)."""
-    lines = [item for item in fetch_response if isinstance(item, bytes)]
+FETCH_UID = re.compile(rb"\bUID (\d+)")
+
+
+def probe_expunged(fetch_response: Sequence[object], uid: str) -> bool:
+    """Whether the probe marked \\Deleted is gone (Auto-Expunge on) or still there, marked (off).
+    Only the probe's own lines count: Gmail can send an unasked-for FETCH about another message in
+    the label in the same answer, and a UID FETCH answer always names its message's UID."""
+    lines = [
+        item for item in fetch_response if isinstance(item, bytes) and (found := FETCH_UID.search(item)) and found.group(1).decode() == uid
+    ]
     if not lines:
         return True
     if b"\\Deleted" not in b" ".join(lines):
@@ -252,7 +259,7 @@ class GmailMailbox(ImapMailbox):
                     status, fetched = connection.uid("FETCH", uid, "(FLAGS)")
                     if status != "OK":
                         raise MailboxError(ErrorCode.UNAVAILABLE, "Gmail didn't answer about the test message.")
-                    expunged = probe_expunged(fetched)
+                    expunged = probe_expunged(fetched, uid)
                 except imaplib.IMAP4.abort:
                     raise  # the connection is gone: put away over a new one, below
                 except (MailboxError, imaplib.IMAP4.error) as error:
@@ -292,11 +299,12 @@ class GmailMailbox(ImapMailbox):
         try:
             status, listing = connection.list('""', "*")
             trash = trash_folder(listing if status == "OK" else ())
-            # Already there when a MOVE went through but its answer was lost with the connection.
-            in_trash = uid is None and self._find_probe(connection, trash, message_id) is not None
-            for folder in () if in_trash else (PROBE_LABEL, self.folders.archive):
+            for folder in (PROBE_LABEL, self.folders.archive):
                 if uid is None:
                     uid = self._find_probe(connection, folder, message_id)
+            # Not where it was, but already in the Trash: a MOVE went through and its answer was lost
+            # with the connection. Looked for last, so a copy that left the probe behind isn't missed.
+            in_trash = uid is None and self._find_probe(connection, trash, message_id) is not None
             if uid is not None:
                 # When MOVE isn't offered or is refused (NO, or BAD, which imaplib raises), a COPY still
                 # puts the probe in the Trash. A copy can leave the probe where it was too, so look.

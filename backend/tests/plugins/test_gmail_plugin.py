@@ -253,12 +253,18 @@ def test_the_probes_uid_comes_from_appenduid():
     ids=["gone", "kept", "kept-seen"],
 )
 def test_a_probe_gmail_drops_at_once_means_auto_expunge_is_on(response: list[object], expunged: bool):
-    assert probe_expunged(response) is expunged
+    assert probe_expunged(response, "42") is expunged
 
 
 def test_a_probe_that_kept_no_deleted_flag_tells_nothing():
     with pytest.raises(MailboxError):
-        probe_expunged([b"5 (UID 42 FLAGS (\\Seen))"])
+        probe_expunged([b"5 (UID 42 FLAGS (\\Seen))"], "42")
+
+
+def test_another_messages_flags_in_the_same_answer_dont_count():
+    # The probe is gone, and Gmail reports another message in the label marked deleted meanwhile.
+    assert probe_expunged([b"3 (FLAGS (\\Deleted) UID 17)"], "42") is True
+    assert probe_expunged([b"3 (FLAGS (\\Deleted) UID 17)", b"5 (UID 42 FLAGS (\\Deleted))"], "42") is False
 
 
 def on_greenmail(mailbox: Mailbox) -> GmailMailbox:
@@ -389,7 +395,7 @@ def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, m
         raise MailboxError(ErrorCode.INTERNAL, "IMAP SEARCH failed")
 
     # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
-    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
     monkeypatch.setattr(gmail, "_search", refused)
 
     # The answer still stands, and the owner hears the test message may not be in the Trash.
@@ -471,7 +477,7 @@ def test_a_connection_that_breaks_while_putting_the_probe_away_keeps_the_answer(
 
     monkeypatch.setattr(imaplib.IMAP4, "list", breaks_once)
     if on:  # GreenMail never auto-expunges, so stand in for Gmail dropping the probe.
-        monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+        monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
 
     assert on_greenmail(mailbox).setup_warnings().warnings == ([AUTO_EXPUNGE_WARNING] if on else [])
     # Put away over a new connection all the same.
@@ -547,7 +553,7 @@ def test_a_probe_that_cant_be_found_again_is_reported(mailbox: Mailbox, monkeypa
     mailbox.create_folder('"[Gmail]/Trash"')
     gmail = on_greenmail(mailbox)
     # Gmail dropped the probe from the label, and All Mail is hidden from IMAP: nowhere to find it.
-    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched: True)
+    monkeypatch.setattr(gmail_mailbox, "probe_expunged", lambda fetched, uid: True)
     monkeypatch.setattr(gmail, "_search", lambda *args: [])
 
     assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
@@ -585,3 +591,26 @@ def test_a_probe_whose_append_answer_is_lost_counts_as_taken(mailbox: Mailbox, m
     [warning] = gmail.setup_warnings().warnings
 
     assert "stopped answering" in warning and PROBE_LEFT_BEHIND in warning
+
+
+def test_a_copy_in_the_trash_doesnt_hide_a_probe_left_in_the_label(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+    copies: list[str] = []
+
+    def lost_copy_answer(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        if command == "MOVE":
+            return ("NO", [b"[CANNOT] Move refused"])
+        answer = uid(self, command, *args)
+        if command == "COPY":
+            copies.append(args[0])
+            if len(copies) == 1:  # copied (GreenMail keeps the source); the answer is lost
+                raise imaplib.IMAP4.abort("socket error: EOF")
+        return answer
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", lost_copy_answer)
+
+    # The retry finds the probe still in the label, not just the copy in the Trash.
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert len(copies) == 2
