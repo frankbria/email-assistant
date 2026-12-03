@@ -476,3 +476,18 @@ def test_a_connection_that_breaks_while_putting_the_probe_away_keeps_the_answer(
     assert len(calls) == 2
     if not on:
         assert len(flags_by_message_id(mailbox, trash)) == 1
+
+
+def test_a_refused_move_falls_back_to_copying_the_probe_to_the_trash(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def refusing_move(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        return ("NO", [b"[CANNOT] Move refused"]) if command == "MOVE" else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", refusing_move)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == []
+    # The probe still reached the Trash.
+    assert len(flags_by_message_id(mailbox, trash)) == 1

@@ -274,8 +274,6 @@ class GmailMailbox(ImapMailbox):
         its Message-ID in the label, or in All Mail (where a probe Gmail dropped from the label still is).
         A broken connection (a timeout, a reset, an abort) is raised, for the caller to retry over a new one."""
         try:
-            if "MOVE" not in connection.capabilities:
-                return
             status, listing = connection.list('""', "*")
             trash = trash_folder(listing if status == "OK" else ())
             for folder in (PROBE_LABEL, self.folders.archive):
@@ -285,7 +283,10 @@ class GmailMailbox(ImapMailbox):
                 found = self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
                 uid = str(found[0]) if len(found) == 1 else None
             if uid is not None:
-                connection.uid("MOVE", uid, f'"{trash}"')
+                # When MOVE isn't offered or is refused, a COPY still puts the probe in the Trash.
+                moved = "MOVE" in connection.capabilities and connection.uid("MOVE", uid, f'"{trash}"')[0] == "OK"
+                if not moved:
+                    connection.uid("COPY", uid, f'"{trash}"')
             if made_label:
                 status, count = connection.select(f'"{PROBE_LABEL}"', readonly=True)
                 if status == "OK" and count and count[0] == b"0":
