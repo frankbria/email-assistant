@@ -276,10 +276,12 @@ class GmailMailbox(ImapMailbox):
                 return expunged, put_away
         except (OSError, imaplib.IMAP4.abort) as error:
             # The connection broke mid-check (a timeout, a reset, an abort): put the probe away over a new one.
-            put_away = False
-            # Sent but unanswered counts as taken: Gmail may have stored it before the answer was lost.
-            with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
-                put_away = self._put_probe_away(connection, None, message_id, sent)
+            # Never sent: nothing to put away. Sent but unanswered counts as taken: Gmail may have
+            # stored it before the answer was lost.
+            put_away = not sent
+            if sent:
+                with suppress(MailboxError, imaplib.IMAP4.error, OSError), self._imap() as connection:
+                    put_away = self._put_probe_away(connection, None, message_id, sent)
             if expunged is not None:
                 return expunged, put_away  # it broke while putting the probe away: the answer still stands
             raise MailboxError(

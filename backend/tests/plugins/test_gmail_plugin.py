@@ -614,6 +614,17 @@ def test_a_probe_whose_append_answer_is_lost_counts_as_taken(mailbox: Mailbox, m
     assert "stopped answering" in warning and PROBE_LEFT_BEHIND in warning
 
 
+def test_a_check_cut_off_before_the_probe_was_sent_reports_nothing_left_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    def timed_out(self: imaplib.IMAP4, *args: object) -> tuple[str, list[object]]:
+        raise TimeoutError("timed out")
+
+    # LIST times out before the probe is sent, and again on any clean-up connection.
+    monkeypatch.setattr(imaplib.IMAP4, "list", timed_out)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "stopped answering" in warning and PROBE_LEFT_BEHIND not in warning
+
+
 def test_a_copy_in_the_trash_doesnt_hide_a_probe_left_in_the_label(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
     trash = '"[Gmail]/Trash"'
     mailbox.create_folder(trash)
