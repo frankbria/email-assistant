@@ -163,10 +163,14 @@ def test_a_failed_refresh_isnt_retried_at_once():
         return {"access_token": "access", "expires_in": 3600}
 
     cache = tokens(post, clock)
+    errors = []
     for _ in range(2):
-        with pytest.raises(TokenRefreshError):
+        with pytest.raises(TokenRefreshError) as raised:
             cache.current()
+        errors.append(raised.value)
     assert len(calls) == 1
+    assert errors[1] is not errors[0]
+    assert (errors[1].message, errors[1].rejected) == (errors[0].message, errors[0].rejected)
     clock.now += 31
     assert cache.current() == "access"
     assert len(calls) == 2

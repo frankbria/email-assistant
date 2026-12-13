@@ -92,7 +92,8 @@ class AccessTokens:
         with self._lock:
             if self._token is None or self._clock() >= self._expires_at:
                 if self._failure is not None and self._clock() < self._failed_at + RETRY_AFTER_SECONDS:
-                    raise self._failure
+                    # A fresh error each time: re-raising one instance from many threads would grow its traceback.
+                    raise TokenRefreshError(self._failure.message, self._failure.rejected)
                 try:
                     token, lifetime = self._refresh()
                 except TokenRefreshError as error:
