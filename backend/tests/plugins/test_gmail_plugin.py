@@ -21,6 +21,7 @@ from gmail_plugin.mailbox import (
     gmail_labels,
     probe_expunged,
     server_text,
+    special_folder,
     trash_folder,
 )
 from gmail_plugin.settings import GmailSettings
@@ -230,6 +231,13 @@ GMAIL_LIST = [
 
 def test_the_trash_is_found_by_its_special_use_flag_whatever_its_name():
     assert trash_folder(GMAIL_LIST) == "[Gmail]/Papierkorb"
+
+
+def test_all_mail_is_found_by_its_special_use_flag_whatever_its_name():
+    listing = [b'(\\HasNoChildren) "/" "INBOX"', b'(\\All \\HasNoChildren) "/" "[Gmail]/Alle Nachrichten"']
+    assert special_folder(listing, b"\\all", "[Gmail]/All Mail") == "[Gmail]/Alle Nachrichten"
+    # \\Allow-ish words aren't \\All: only the whole flag counts.
+    assert special_folder([b'(\\Allfoo) "/" "Other"'], b"\\all", "[Gmail]/All Mail") == "[Gmail]/All Mail"
 
 
 def test_without_a_special_use_trash_the_english_name_is_assumed():
@@ -613,3 +621,19 @@ def test_a_copy_in_the_trash_doesnt_hide_a_probe_left_in_the_label(mailbox: Mail
     # The retry finds the probe still in the label, not just the copy in the Trash.
     assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
     assert len(copies) == 2
+
+
+def test_a_move_answered_ok_that_moved_nothing_is_reported(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    trash = '"[Gmail]/Trash"'
+    mailbox.create_folder(trash)
+    uid = imaplib.IMAP4.uid
+
+    def empty_ok(self: imaplib.IMAP4, command: str, *args: str) -> tuple[str, list[object]]:
+        # As when the UID was already gone: IMAP allows OK for a MOVE that matched nothing.
+        return ("OK", [None]) if command == "MOVE" else uid(self, command, *args)
+
+    monkeypatch.setattr(imaplib.IMAP4, "uid", empty_ok)
+    monkeypatch.setattr(imaplib.IMAP4, "capabilities", ("IMAP4REV1", "MOVE", "UIDPLUS"), raising=False)
+
+    assert on_greenmail(mailbox).setup_warnings().warnings == [PROBE_LEFT_BEHIND]
+    assert flags_by_message_id(mailbox, trash) == {}

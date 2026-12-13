@@ -65,12 +65,17 @@ def left_behind_note(message: str, put_away: bool) -> str:
     return message if put_away else f"{message} {PROBE_LEFT_BEHIND}"
 
 
-def trash_folder(listing: Sequence[object]) -> str:
-    """The folder LIST marks \\Trash (SPECIAL-USE, so any interface language), else the English name."""
+def special_folder(listing: Sequence[object], use: bytes, default: str) -> str:
+    """The folder LIST marks with a SPECIAL-USE flag (so any interface language), else default."""
     for line in listing:
-        if isinstance(line, bytes) and (match := LIST_LINE.match(line)) and b"\\trash" in match["attributes"].lower():
+        if isinstance(line, bytes) and (match := LIST_LINE.match(line)) and use in match["attributes"].lower().split():
             return match["name"].strip(b'"').decode()
-    return DEFAULT_TRASH
+    return default
+
+
+def trash_folder(listing: Sequence[object]) -> str:
+    """The folder LIST marks \\Trash, else the English name."""
+    return special_folder(listing, b"\\trash", DEFAULT_TRASH)
 
 
 def append_uid(response: Sequence[object]) -> tuple[str, int] | None:
@@ -296,8 +301,10 @@ class GmailMailbox(ImapMailbox):
         hidden from IMAP."""
         try:
             status, listing = connection.list('""', "*")
-            trash = trash_folder(listing if status == "OK" else ())
-            for folder in (PROBE_LABEL, self.folders.archive):
+            listed = listing if status == "OK" else ()
+            trash = trash_folder(listed)
+            # All Mail by its \\All flag, so a Gmail in another interface language is covered too.
+            for folder in (PROBE_LABEL, special_folder(listed, b"\\all", self.folders.archive)):
                 if uid is None:
                     uid = self._find_probe(connection, folder, message_id)
             # Not where it was, but already in the Trash: a MOVE went through and its answer was lost
@@ -311,6 +318,10 @@ class GmailMailbox(ImapMailbox):
                     or self._search(connection, "HEADER", "Message-ID", f'"{message_id}"')
                 ):
                     return False  # still where it was
+                # An OK names no message when the UID was already gone (another client moved the probe
+                # meanwhile), so only finding the probe in the Trash shows it got there.
+                if self._find_probe(connection, trash, message_id) is None:
+                    return False
             put_away = in_trash or uid is not None or not stored
         except imaplib.IMAP4.abort:
             raise
