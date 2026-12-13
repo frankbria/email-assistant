@@ -16,6 +16,7 @@ from datetime import datetime
 from email.message import EmailMessage
 
 from gmail_plugin.settings import GOOGLE_TOKEN_URL
+from imap_mailbox.mailbox import sign_out
 from imap_mailbox.oauth import AccessTokens, xoauth2
 
 from tests.utils.mail_server import Mailbox, build_message
@@ -77,7 +78,7 @@ class GmailAccount(Mailbox):
                 connection.authenticate("XOAUTH2", lambda _challenge: next(answers, b""))
             yield connection
         finally:
-            connection.logout()
+            sign_out(connection)  # Gmail sometimes holds a LOGOUT answer past the 30-second read timeout (#95)
 
     def create_folder(self, folder: str) -> None:
         """Gmail already has its archive (All Mail) and Sent."""
