@@ -267,6 +267,13 @@ def test_another_messages_flags_in_the_same_answer_dont_count():
     assert probe_expunged([b"3 (FLAGS (\\Deleted) UID 17)", b"5 (UID 42 FLAGS (\\Deleted))"], "42") is False
 
 
+def assert_probe_label_kept_empty(mailbox: Mailbox) -> None:
+    """The check never removes its label (no safe DELETE-if-empty in IMAP), and leaves nothing in it."""
+    with mailbox.imap() as connection:
+        assert connection.list('""', f'"{PROBE_LABEL}"')[1] != [None]
+    assert flags_by_message_id(mailbox, f'"{PROBE_LABEL}"') == {}
+
+
 def on_greenmail(mailbox: Mailbox) -> GmailMailbox:
     bridge = fake_bridge()
     return GmailMailbox(
@@ -304,14 +311,13 @@ def test_with_auto_expunge_off_there_is_no_warning_and_the_probe_ends_in_the_tra
     assert on_greenmail(mailbox).setup_warnings().warnings == []
 
     # The probe ran in its own label (Gmail ignores Auto-Expunge in the Trash), then went to the
-    # Trash, and the emptied label was removed.
+    # Trash. The label stays, empty: nothing is ever removed.
     trash_flags = flags_by_message_id(mailbox, trash)
     probes = [flags for message_id, flags in trash_flags.items() if message_id not in (in_trash, marked)]
     assert len(probes) == 1 and b"\\Deleted" in probes[0]
     assert b"\\Deleted" not in trash_flags[in_trash] and b"\\Deleted" in trash_flags[marked]
     assert b"\\Deleted" not in flags_by_message_id(mailbox, "INBOX")[in_inbox]
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+    assert_probe_label_kept_empty(mailbox)
 
 
 def test_a_probe_label_already_there_is_reused_and_its_other_mail_kept(mailbox: Mailbox):
@@ -342,10 +348,7 @@ def test_an_empty_probe_label_the_owner_already_had_is_kept(mailbox: Mailbox):
 
     assert on_greenmail(mailbox).setup_warnings().warnings == []
 
-    # Only a label the check made itself is removed.
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] != [None]
-    assert flags_by_message_id(mailbox, f'"{PROBE_LABEL}"') == {}
+    assert_probe_label_kept_empty(mailbox)
 
 
 def test_a_probe_gmail_took_without_saying_where_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
@@ -361,11 +364,10 @@ def test_a_probe_gmail_took_without_saying_where_is_still_put_away(mailbox: Mail
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and "didn't say where" in warning
-    # Found again by its Message-ID and moved to the Trash, unmarked; the label it made is gone.
+    # Found again by its Message-ID and moved to the Trash, unmarked; the label stays, empty.
     probes = list(flags_by_message_id(mailbox, trash).values())
     assert len(probes) == 1 and b"\\Deleted" not in probes[0]
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+    assert_probe_label_kept_empty(mailbox)
 
 
 def test_a_probe_label_renumbered_mid_check_is_not_trusted(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
@@ -402,7 +404,7 @@ def test_a_failed_clean_up_doesnt_hide_auto_expunge_being_on(mailbox: Mailbox, m
     assert gmail.setup_warnings().warnings == [AUTO_EXPUNGE_WARNING, PROBE_LEFT_BEHIND]
 
 
-def test_an_imap_error_mid_check_is_a_warning_and_leaves_no_label_behind(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+def test_an_imap_error_mid_check_is_a_warning_and_leaves_the_label_empty(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
     mailbox.create_folder('"[Gmail]/Trash"')
 
     def bad(self: object, *args: object) -> tuple[str, list[bytes]]:
@@ -412,8 +414,7 @@ def test_an_imap_error_mid_check_is_a_warning_and_leaves_no_label_behind(mailbox
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and "Could not parse command" in warning
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+    assert_probe_label_kept_empty(mailbox)
 
 
 def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
@@ -430,8 +431,7 @@ def test_a_probe_gmail_wouldnt_mark_is_still_put_away(mailbox: Mailbox, monkeypa
     assert "couldn't check" in warning.lower() and "didn't mark" in warning
     probes = list(flags_by_message_id(mailbox, trash).values())
     assert len(probes) == 1 and b"\\Deleted" not in probes[0]
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+    assert_probe_label_kept_empty(mailbox)
 
 
 @pytest.mark.parametrize(
@@ -450,10 +450,9 @@ def test_a_connection_that_breaks_mid_check_is_a_warning_and_the_probe_is_put_aw
     [warning] = on_greenmail(mailbox).setup_warnings().warnings
 
     assert "couldn't check" in warning.lower() and "stopped answering" in warning
-    # Put away over a new connection: in the Trash, and the label the check made is gone.
+    # Put away over a new connection: in the Trash, and the label stays, empty.
     assert len(flags_by_message_id(mailbox, trash)) == 1
-    with mailbox.imap() as connection:
-        assert connection.list('""', f'"{PROBE_LABEL}"')[1] == [None]
+    assert_probe_label_kept_empty(mailbox)
 
 
 @pytest.mark.parametrize(
