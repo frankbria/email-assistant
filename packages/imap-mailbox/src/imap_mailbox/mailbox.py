@@ -39,6 +39,20 @@ from imap_mailbox.settings import ImapMailboxSettings
 logger = logging.getLogger(__name__)
 
 SNIPPET_LENGTH = 200
+# How long a LOGOUT answer is waited for. Every command before it has had its answer, so a server slow
+# to answer LOGOUT (Gmail, now and then, for over 30 seconds) changes only how long the caller waits.
+LOGOUT_SECONDS = 3
+
+
+def sign_out(connection: imaplib.IMAP4) -> None:
+    """LOGOUT without waiting long for its answer, and the socket closed whatever happens."""
+    with suppress(Exception):
+        connection.sock.settimeout(LOGOUT_SECONDS)
+        connection.logout()
+    with suppress(Exception):
+        connection.shutdown()  # logout() closes it only when the answer came; a second close is harmless
+
+
 # Refs travel into IMAP SEARCH; a CR/LF would end the command and start another.
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -230,14 +244,12 @@ class ImapMailbox:
         try:
             self._imap_sign_in(connection, oauth_response)
         except imaplib.IMAP4.error as error:
-            with suppress(Exception):
-                connection.logout()
+            sign_out(connection)
             raise MailboxError(ErrorCode.AUTH_FAILED, self.login_rejected_message("IMAP")) from error
         try:
             yield connection
         finally:
-            with suppress(Exception):
-                connection.logout()
+            sign_out(connection)
 
     @contextmanager
     def _smtp(self) -> Iterator[smtplib.SMTP]:
