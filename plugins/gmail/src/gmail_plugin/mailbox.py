@@ -267,8 +267,9 @@ class GmailMailbox(ImapMailbox):
                 except imaplib.IMAP4.abort:
                     raise  # the connection is gone: put away over a new one, below
                 except (MailboxError, imaplib.IMAP4.error) as error:
-                    # Found again by its Message-ID, never by a UID that may no longer be the probe's.
-                    put_away = self._put_probe_away(connection, None, message_id, stored)
+                    # Gmail answered NO or BAD before taking the probe, so there's nothing to put away.
+                    # Otherwise it's found again by its Message-ID, never by a UID that may no longer be the probe's.
+                    put_away = not stored or self._put_probe_away(connection, None, message_id, stored)
                     message = error.message if isinstance(error, MailboxError) else f"Gmail refused a step of the check ({error})."
                     raise MailboxError(ErrorCode.UNAVAILABLE, left_behind_note(message, put_away)) from error
                 put_away = self._put_probe_away(connection, None if expunged else uid, message_id, stored)

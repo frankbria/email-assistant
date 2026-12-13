@@ -350,6 +350,20 @@ def test_when_gmail_refuses_the_probe_the_owner_is_told_why_and_to_check_the_set
     assert "[CANNOT] Unable to append (Failure)" in warning
 
 
+def test_a_refused_probe_isnt_reported_left_behind_when_clean_up_fails(mailbox: Mailbox, monkeypatch: pytest.MonkeyPatch):
+    def refuse(self: object, *args: object) -> tuple[str, list[bytes]]:
+        return "NO", [b"[OVERQUOTA] Account exceeded storage quota"]
+
+    def no_search(self: object, *args: object) -> tuple[str, list[bytes]]:
+        raise imaplib.IMAP4.error("SEARCH refused")
+
+    monkeypatch.setattr(imaplib.IMAP4, "append", refuse)
+    monkeypatch.setattr(imaplib.IMAP4, "uid", no_search)
+    [warning] = on_greenmail(mailbox).setup_warnings().warnings
+
+    assert "[OVERQUOTA]" in warning and PROBE_LEFT_BEHIND not in warning
+
+
 def test_an_empty_probe_label_the_owner_already_had_is_kept(mailbox: Mailbox):
     mailbox.create_folder('"[Gmail]/Trash"')
     mailbox.create_folder(f'"{PROBE_LABEL}"')
