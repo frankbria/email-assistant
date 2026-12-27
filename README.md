@@ -37,12 +37,34 @@ mailbox plugin (MCP) → sync → minimize → (redact) → rules → AI proposa
   email. If it fails, you get an ask-owner card; the app never guesses.
 - **Verbs.** `reply`, `forward`, `digest`, `snooze`, `follow_up`, `todo`, `archive_noise`, `unsubscribe`.
 - **Permissions.** Each verb is `autonomous`, `ask` or `never_auto`, set on the Settings screen and mirrored in a
-  readable `permissions.yaml`. Every verb has a ceiling: a `forward` never goes out on its own, and `unsubscribe`
-  always needs your tap.
+  readable `permissions.yaml`. Every verb starts at `ask`, except `unsubscribe`, which starts at `never_auto`.
+  Every verb has a ceiling: `forward`, `todo` and `unsubscribe` can never run on their own. After 10 approvals
+  in a row of one verb with no edits, the app offers once to make it `autonomous`. It never promotes a verb
+  without your yes.
 - **Learning.** Your corrections, ask-owner answers ("always do this for this sender/list") and restores of mail
   the app archived become rules and examples, so similar mail is handled your way next time.
 - **Never losing mail.** Mail is only archived once its jobs are done. Every action is logged in History, and
   archives can be undone. Noise the app filtered stays in the Filtered view for 30 days, one tap from restore.
+
+## ✉️ What it does to your mailbox
+
+The plugins can do only what the `mailbox/1` contract offers: list, read, archive, restore and send.
+
+- **Reads** your inbox. The IMAP plugins fetch with `BODY.PEEK`, so reading doesn't mark mail as read.
+- **Archives** an email once its jobs are done, or when an `archive_noise` or `digest` job finishes. On Gmail
+  that removes the Inbox label; elsewhere it moves the message to the archive folder. Restore and undo move it
+  back. On an IMAP server without `MOVE`, the move is a copy, checked, and then that one message is removed from
+  the inbox with `UID EXPUNGE`. A server that has neither `MOVE` nor `UIDPLUS` is refused.
+- **Sends** mail from your account: replies and forwards you approve (or replies you've made `autonomous`), and
+  the one email a `mailto:` unsubscribe asks for, after you tap it. Mail goes out over SMTP. Whether a copy lands in Sent depends on the server; the IMAP plugin can also save
+  one (`append_sent`, off by default).
+  For an `https` unsubscribe link, your own browser opens the page; the server never fetches links from mail.
+- **Never deletes** your mail or empties a folder. It makes no drafts and sets no flags or labels on your mail.
+- **The Gmail setup check** (Auto-Expunge, run only when you open the setup checklist) writes its own test data:
+  it creates a label named "Email assistant setup check", adds a test message there, marks only that message
+  deleted to see whether Gmail drops it at once, then moves it to the Trash (emptied by Gmail after 30 days).
+  The label stays afterwards. If the test message can't be moved, the check says so, and you can delete it by
+  hand.
 
 ## 📱 Screens
 
@@ -108,7 +130,8 @@ which you set in `.env`.
   the machine where Proton Mail Bridge runs; when the app runs elsewhere (as in Docker), the plugin serves MCP over
   HTTP on your tailnet and `plugins.yaml` points at it.
 - **Gmail:** follow [`plugins/gmail/README.md`](plugins/gmail/README.md): turn on 2-Step Verification, create an
-  app password, and check IMAP is allowed (personal accounts always have it; on Google Workspace the admin
+  app password (or, where Google offers no app passwords, set up OAuth as that README describes), and check IMAP
+  is allowed (personal accounts always have it; on Google Workspace the admin
   must allow it). The plugin ships with the backend, in the Docker image too; its `plugins.yaml` entry runs
   `command: gmail-plugin` over stdio.
 
@@ -146,6 +169,16 @@ MongoDB container (`--profile local-mongo`).
 - **Weekly metrics workflow.** `.github/workflows/metrics.yml` runs the command every Monday (and on demand) over
   the committed synthetic test set, `backend/tests/fixtures/synthetic_test_set.jsonl`. It needs the
   `ANTHROPIC_API_KEY` repository secret (Settings → Secrets and variables → Actions) and fails if it's missing.
+  Each run is billed to that key.
+
+## ⚙️ CI and images
+
+- `ci.yml` runs the tests on every pull request and push to `main`.
+- `images.yml` builds both Docker images on pull requests that touch them. On every push to `main`, it publishes
+  them to GHCR as `:<commit sha>` and moves `:latest`. Nothing redeploys on its own: a host picks up a new image
+  only when you set `IMAGE_TAG` (or pull `:latest`) and run `docker compose up -d` again
+  ([`docs/deployment.md`](docs/deployment.md)).
+- `gmail-live.yml` runs the live Gmail tests against a test account, and only when you start it by hand.
 
 ## 🚧 Status
 
