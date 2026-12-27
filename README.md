@@ -59,7 +59,11 @@ The plugins can do only what the `mailbox/1` contract offers: list, read, archiv
   the one email a `mailto:` unsubscribe asks for, after you tap it. Mail goes out over SMTP. Whether a copy lands in Sent depends on the server; the IMAP plugin can also save
   one (`append_sent`, off by default).
   For an `https` unsubscribe link, your own browser opens the page; the server never fetches links from mail.
-- **Never deletes** your mail or empties a folder. It makes no drafts and sets no flags or labels on your mail.
+- **Has no delete or empty-folder action.** A move does take the message out of the folder it was in (on IMAP
+  without `MOVE`, by marking that one copy `\Deleted` and expunging it, after the new copy is checked), and on
+  Gmail archive and restore are label changes (Inbox off, Inbox back on). With Gmail's Auto-Expunge on, Gmail
+  itself can send archived mail to the Trash; the setup checklist warns about this. Apart from that it makes no
+  drafts and sets no flags or labels on your mail.
 - **The Gmail setup check** (Auto-Expunge, run only when you open the setup checklist) writes its own test data:
   it creates a label named "Email assistant setup check", adds a test message there, marks only that message
   deleted to see whether Gmail drops it at once, then moves it to the Trash (emptied by Gmail after 30 days).
